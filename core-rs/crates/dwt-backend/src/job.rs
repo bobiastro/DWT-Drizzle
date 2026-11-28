@@ -46,6 +46,8 @@ pub struct JobConfig {
     pub tune_jobs: usize,
     pub frames_dir: String,
     pub keep_frames: bool,
+    /// 卫星拖尾整帧剔除（CLI `--trail-drop` 同款，默认开）。
+    pub trail_drop: bool,
     pub crop: usize,
     pub sharp_tiles: usize,
     pub center: String,
@@ -119,12 +121,15 @@ impl Default for JobConfig {
             tune_jobs: 2,
             frames_dir: String::new(),
             keep_frames: false,
+            trail_drop: true,
             crop: 0,
             sharp_tiles: 0,
             center: String::new(),
             b: 2.0,
             flux_pow: 0.0,
-            fwhm_search: 0,
+            // CLI 默认 `--fwhm-search 32`（`crates/dwt-rs/src/main.rs`:220）；0 会跳过
+            // 复心搜索，`fwhm_at` 落在离星核偏心的窗口上，实测中位 2.97px vs CLI 3.61px。
+            fwhm_search: 32,
             gpu: "auto".into(),
             frame: String::new(),
             crop_cover: 0.9,
@@ -337,6 +342,7 @@ pub fn run_job_with_progress(
 
     let mut frames: Vec<Img> = Vec::with_capacity(selected.len());
     let mut frame_sigmas: Vec<f32> = Vec::with_capacity(selected.len());
+    let mut skies: Vec<f32> = Vec::with_capacity(selected.len());
     for (i, p) in selected.iter().enumerate() {
         check_cancel(cancel)?;
         let (_, src) = xisf::read_xisf(p).map_err(|e| format!("读取 {}: {e}", p.display()))?;
@@ -365,12 +371,88 @@ pub fn run_job_with_progress(
             cfg.fwhm_search
         ));
         frame_sigmas.push(sig.max(1e-6));
+        skies.push(sky);
         frames.push(img);
         progress(JobProgress {
             stage: "归一化".into(),
             current: selected.len() + i + 1,
             total: total + selected.len(),
         });
+    }
+
+    // ---- 天空基准：把每帧的 pedestal 拉到「最接近中位天光的那一帧」 ----
+    // 与 CLI 的 `[天]` 一步等价（`crates/dwt-rs/src/main.rs`:1352-1366）：
+    // flatten 只去倾角、保留各帧自己的电平，所以帧间天光差（本组实测中位 ±10%，
+    // 最大 +590%）会原样留到帧栈里。叠加本身能容忍它，但跨帧排异的尺度是
+    // `mean|dev|`（`drzrej::winsor_block_scale`），这份 pedestal 散布会把阈值抬
+    // 高——实测尺度中位 3.903e-4 vs CLI 1.075e-4（3.6×），于是 clip 打不到宇迹，
+    // 只打到帧间天光差。
+    if !skies.is_empty() {
+        let sky_med = image::median_of(&skies);
+        let anchor_i = (0..skies.len())
+            .min_by(|&i, &j| {
+                (skies[i] - sky_med)
+                    .abs()
+                    .total_cmp(&(skies[j] - sky_med).abs())
+            })
+            .unwrap_or(0);
+        let sky0 = skies[anchor_i];
+        let mut shifted = 0usize;
+        for (i, f) in frames.iter_mut().enumerate() {
+            let off = skies[i] - sky0;
+            if off != 0.0 {
+                for v in &mut f.d {
+                    *v -= off;
+                }
+                shifted += 1;
+            }
+        }
+        log(&format!(
+            "[天] 天空基准 {sky0:.6e}（锚帧 {anchor_i}，中位 {sky_med:.6e}）噪声中位 {:.6e} 平移 {shifted}/{} 帧",
+            image::median_of(&frame_sigmas),
+            frames.len()
+        ));
+    }
+
+    // ---- 卫星拖尾：整帧剔除（Python `core/pws.py`:3460-3488；CLI 同款）----
+    // 放在逐帧 FWHM 统计之前：命中帧不进 fmed/C、不进权重表，也不参与配准与
+    // 叠加。不能只降权——`strip_weights` 逐像素归一 mean_i(W)=1，某个画布像素
+    // 只剩这一帧覆盖时分母只剩它自己，标量权重被整体约掉，拖尾照样留痕。
+    if cfg.trail_drop {
+        let mut hits: Vec<Option<(usize, f32)>> = Vec::with_capacity(frames.len());
+        for (i, f) in frames.iter().enumerate() {
+            check_cancel(cancel)?;
+            let (px, ln) = dwt_rs::trail::trail_pixels(f);
+            hits.push((ln > 0.0).then_some((px, ln)));
+            progress(JobProgress {
+                stage: "拖尾".into(),
+                current: selected.len() + i + 1,
+                total: total + 2 * selected.len(),
+            });
+        }
+        let hit_idx: Vec<usize> = (0..hits.len()).filter(|&i| hits[i].is_some()).collect();
+        if hit_idx.is_empty() {
+            log(&format!("[C] 未检出卫星拖尾（{} 帧全干净）", frames.len()));
+        } else {
+            let n_total = frames.len();
+            let keep: Vec<usize> = (0..n_total).filter(|&i| hits[i].is_none()).collect();
+            let mut src: Vec<Option<Img>> =
+                std::mem::take(&mut frames).into_iter().map(Some).collect();
+            frames = keep.iter().map(|&i| src[i].take().expect("frame taken twice")).collect();
+            // skies 只被上面 [天] 平移读过，这里不必再裁剪。
+            frame_sigmas = keep.iter().map(|&i| frame_sigmas[i]).collect();
+            log(&format!(
+                "[筛选] 卫星拖尾整帧剔除 {} 帧（{}），参与 {}/{}",
+                hit_idx.len(),
+                hit_idx
+                    .iter()
+                    .map(|&i| format!("#{i}（长 {:.0}px）", hits[i].expect("hit").1))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                frames.len(),
+                n_total
+            ));
+        }
     }
 
     // Pick the frame with the most detected stars, then measure all frames on
@@ -387,17 +469,34 @@ pub fn run_job_with_progress(
             total: total + selected.len(),
         });
     }
-    let probe = best.0;
-    let stars = detect::build_star_table(&frames[probe], cfg.n_star, 26, 25.0);
+    let mut probe = best.0;
+    let mut stars = detect::build_star_table(&frames[probe], cfg.n_star, 26, 25.0);
     if stars.len() < 3 {
         return Err("检测到的星点太少，无法测 FWHM/配准".into());
     }
     log(&format!("[星表] 参考帧 {probe}，{} 颗星（表 {}）", stars.len(), best.1));
 
+    // Python 的 `c_star` 只给「逐帧 PSF 探针」抽样（`_cs`），配准仍用整表；
+    // CLI 默认 `--c-star 64`（`crates/dwt-rs/src/main.rs`:1483-1486）。用整表
+    // 120 颗去 `measure_fwhm_search` 会把暗星也拉进同一个全局搜索，实测中位
+    // 2.82px vs CLI 3.61px；`C_i=(fmed/fwhm_i)^A`（A=20）对这份偏差极敏感。
+    let cstars: Vec<(usize, usize)> = if cfg.c_star > 0 && stars.len() > cfg.c_star {
+        let step = (stars.len() / cfg.c_star).max(1);
+        let v: Vec<(usize, usize)> =
+            stars.iter().copied().step_by(step).take(cfg.c_star).collect();
+        log(&format!(
+            "[C] 星点池按 c_star {} 抽样：步长 {step}，保留 {} 颗",
+            cfg.c_star,
+            v.len()
+        ));
+        v
+    } else {
+        stars.clone()
+    };
     let mut fwhms = Vec::with_capacity(frames.len());
     for (i, f) in frames.iter().enumerate() {
         check_cancel(cancel)?;
-        let v = detect::measure_fwhm_search(f, &stars, 16, cfg.fwhm_search);
+        let v = detect::measure_fwhm_search(f, &cstars, 16, cfg.fwhm_search);
         fwhms.push(v);
         let msg = if v.is_finite() {
             format!("[C] 帧{i} FWHM={v:.2}px")
@@ -457,6 +556,11 @@ pub fn run_job_with_progress(
     if !cfg.aligned {
         let refc = register::centroids(&frames[probe], &stars, 8);
         let mut solved = 0usize;
+        // `theta` vs `theta+180` on held-out stars (register::estimate_decided):
+        // a meridian flip is a genuine 176..179 deg solution, a coincidental
+        // asterism match has to be refused instead of forced into the canvas.
+        let mut prior_theta = 0.0f32;
+        let mut dropped: Vec<(usize, String)> = Vec::new();
         for i in 0..frames.len() {
             if i == probe {
                 continue;
@@ -464,16 +568,34 @@ pub fn run_job_with_progress(
             check_cancel(cancel)?;
             let own = detect::build_star_table(&frames[i], cfg.n_star, 26, 25.0);
             let cc = register::centroids(&frames[i], &own, 8);
-            match register::estimate(&refc, &cc, 64.0) {
+            let d = register::estimate_decided(
+                &refc,
+                &cc,
+                64.0,
+                (frames[i].w as f32, frames[i].h as f32),
+                Some(prior_theta),
+            );
+            match d.sim {
                 Some(sim) => {
+                    let ev: Vec<String> = d
+                        .hyps
+                        .iter()
+                        .map(|h| format!("{} {}/{}", h.label, h.n_hold, h.rms_hold))
+                        .collect();
+                    let ch = d.chosen.map(|k| d.hyps[k]).unwrap_or(d.hyps[0]);
                     log(&format!(
-                        "[配准] 帧{i} dx={:+.2} dy={:+.2} rot={:+.3} k={:.5} n={} rms={:.2}",
-                        sim.ux, sim.uy, sim.theta, sim.k, sim.n, sim.rms
+                        "[配准] 帧{i} dx={:+.2} dy={:+.2} rot={:+.3} k={:.5} n={} rms={:.2} 留出{}/{} 假设[{}]",
+                        sim.ux, sim.uy, sim.theta, sim.k, sim.n, sim.rms, ch.n_hold, ch.rms_hold,
+                        ev.join(" ")
                     ));
                     sims[i] = sim;
+                    prior_theta = sim.theta;
                     solved += 1;
                 }
-                None => log(&format!("[配准] 帧{i} 匹配失败，退回恒等变换")),
+                None => {
+                    log(&format!("[配准] 帧{i} 排除：{}", d.reason));
+                    dropped.push((i, d.reason));
+                }
             }
         }
         if let Some(ps) = sims.get(probe).filter(|s| !s.is_identity()) {
@@ -482,7 +604,31 @@ pub fn run_job_with_progress(
                 *s = s.compose(&inv);
             }
         }
-        log(&format!("[配准] {} 帧，成功 {solved}，最大旋转 {:.3}°/尺度偏差 {:.3}", frames.len(),
+        // Drop the frames no hypothesis could anchor: keeping them with an
+        // identity sim would smear them across the whole canvas.
+        if !dropped.is_empty() {
+            if dropped.len() == frames.len() {
+                return Err("没有一帧能配准，拒绝出图".to_string());
+            }
+            let keep: Vec<usize> = (0..frames.len())
+                .filter(|i| !dropped.iter().any(|(j, _)| j == i))
+                .collect();
+            let mut src: Vec<Option<Img>> =
+                std::mem::take(&mut frames).into_iter().map(Some).collect();
+            frames = keep.iter().map(|&i| src[i].take().expect("frame taken twice")).collect();
+            fwhms = keep.iter().map(|&i| fwhms[i]).collect();
+            frame_sigmas = keep.iter().map(|&i| frame_sigmas[i]).collect();
+            sims = keep.iter().map(|&i| sims[i]).collect();
+            probe = keep.iter().position(|&i| i == probe).unwrap_or(0);
+            stars = detect::build_star_table(&frames[probe], cfg.n_star, 26, 25.0);
+            log(&format!(
+                "[配准] 排除 {} 帧无法配准的帧（不参与叠加），参与叠加 {} 帧",
+                dropped.len(),
+                frames.len()
+            ));
+        }
+        log(&format!("[配准] {} 帧，成功 {solved}，排除 {}，最大旋转 {:.3}°/尺度偏差 {:.3}", frames.len(),
+            dropped.len(),
             sims.iter().map(|s| s.theta.abs()).fold(0.0f32, f32::max),
             sims.iter().map(|s| (s.k - 1.0).abs()).fold(0.0f32, f32::max)));
     } else {
@@ -614,22 +760,75 @@ pub fn run_job_with_progress(
     let mut acc = Acc::new(plan);
     let mut sq_acc = Acc::new(acc.plan);
     let pixfrac = if cfg.drizzle { cfg.drizzle_pix.clamp(0.3, 1.0) } else { 1.0 };
-    let drop_mul = if cfg.aligned { 1.0 } else { 2.0 };
+    // 单色（已校准）路径的液滴边长 = pixfrac，与 Python 一致（CLI 的 `dmul = 1`）。
+    // 旧代码在 `!aligned` 时乘 2，那是「开了配准就加倍」的启发式，等价于 CFA 的
+    // 2×2 同色格点补偿；单色用它等于把成品多糊 ~2 个输入像素（实测 FwhmOutput
+    // 8.25px vs CLI 5.92px on HFG1-3 O）。
+    let drop_mul = 1.0f32;
     let rej_rate: f32;
     if cfg.drizzle || !cfg.aligned {
         // 与 Python 一致：drizzle 路径不传 frame_sig（rej_z 只影响非 drizzle 路径），
         // 排异比例上限用 rej_gate（= rej_max_frac）。
-        rej_rate = stack::reject_ext(
-            &frames,
-            &mut wts,
-            Some(&rfield_img),
-            sky_level,
-            cfg.rej_k,
-            cfg.rej_gate,
-            None,
-            true,
-            stack::RejMode::parse(&cfg.rej_mode),
-        );
+        //
+        // 排异是「跨帧」判断，必须在帧真正对齐的地方做：输出画布上、每帧相似变换
+        // 之后（CLI `crates/dwt-rs/src/main.rs`:2586-2700 的同一段逻辑）。在未配准
+        // 的原始帧栈上做逐像素跨帧检验，一个旋转 176°/平移 3000px 的星核在每一帧
+        // 的同一像素上都对应别处的天空，于是「每帧都是离群」→ 权重清零 → 救援规则
+        // 把天光写进星核，这就是 15× 强度稀释（σ 反而变大、天光不变）。
+        let pf_drop = (pixfrac * drop_mul).max(0.3);
+        rej_rate = if cfg.rej_k > 0.0 {
+            let ones = vec![1.0f32; frames[0].d.len()];
+            let places_a: Vec<drizzle::FramePlace<'_>> = frames
+                .iter()
+                .zip(sims.iter())
+                .map(|(f, s)| drizzle::FramePlace {
+                    img: f,
+                    ux: s.ux,
+                    uy: s.uy,
+                    theta: s.theta,
+                    k: s.k,
+                    w: &ones,
+                    cfa: None,
+                })
+                .collect();
+            let mut acc_a = Acc::new(plan);
+            drizzle::drizzle_add_many(&mut acc_a, &places_a, pf_drop);
+            let anchor = acc_a.finish();
+            let kw = cfg.rej_k.max(2.0);
+            let sc = dwt_rs::drzrej::winsor_block_scale(&frames, &wts, &sims, plan, &anchor, kw);
+            let smed = image::median_of(
+                &sc.d.iter().copied().filter(|v| v.is_finite()).collect::<Vec<f32>>(),
+            );
+            let mode = stack::RejMode::parse(&cfg.rej_mode);
+            let kclip = if matches!(mode, stack::RejMode::Esd) {
+                (0.5 * cfg.rej_k).max(1.0)
+            } else {
+                cfg.rej_k
+            };
+            log(&format!(
+                "[排异] 画布锚 = 全栈 {} 帧等权 drizzle 均值（{}×{}，pixfrac {:.2}），尺度 = 64×64 块 winsor(k={:.2}) 中位 {:.3e}；kclip {:.2} → 单边理论 {:.2}%",
+                frames.len(),
+                plan.w,
+                plan.h,
+                pf_drop,
+                kw,
+                smed,
+                kclip,
+                100.0 * dwt_rs::drzrej::expected_rate(kclip)
+            ));
+            let rule = dwt_rs::drzrej::CanvasRule {
+                anchor: &anchor,
+                scale: &sc,
+                r: dwt_rs::drzrej::RGrid::Frame(&rfield_img),
+                sky: sky_level,
+                kclip,
+                rej_k: cfg.rej_k,
+                gate: cfg.rej_gate,
+            };
+            dwt_rs::drzrej::canvas_reject(&frames, &mut wts, &sims, plan, &rule, 24)
+        } else {
+            0.0
+        };
         // Python `kernel='psfmatch'`：按 PSF 目标把每帧核换成更宽的高斯
         // （drizzle.py:2032-2130 / `_psfmatch_blur`），只在 drizzle 路径生效。
         let pm_frames: Option<Vec<Img>> = if cfg.kernel == "psfmatch" || cfg.kernel == "psf" {
@@ -654,7 +853,7 @@ pub fn run_job_with_progress(
                 sims[i].uy,
                 sims[i].theta,
                 sims[i].k,
-                (pixfrac * drop_mul).max(0.3),
+                pf_drop,
                 &wts[i].d,
             );
             let wimg = Img::from_vec(cw, ch, wts[i].d.clone());
@@ -665,7 +864,7 @@ pub fn run_job_with_progress(
                 sims[i].uy,
                 sims[i].theta,
                 sims[i].k,
-                (pixfrac * drop_mul).max(0.3),
+                pf_drop,
                 &wts[i].d,
             );
             progress(JobProgress {
@@ -742,8 +941,16 @@ pub fn run_job_with_progress(
     // ---- product header: frame keywords + PWS properties ------------------
     let neff_ok: Vec<f32> = neff.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
     let fwhm_out = {
-        let probe: Vec<(usize, usize)> = stars.iter().copied().take(48).collect();
-        let v = if probe.is_empty() { f32::NAN } else { detect::measure_fwhm(&out_img, &probe, 16) };
+        // `stars` live in input-frame coordinates; the product is on the canvas
+        // grid (plan.s ×), so detect the probes in the product itself — that is
+        // what the CLI does (`crates/dwt-rs/src/main.rs`:2951-2958) and why the
+        // old number (8.25 px) was not comparable to the CLI's 5.92 px.
+        let probe = detect::build_star_table(&out_img, 80, 26, 25.0);
+        let v = if probe.is_empty() {
+            f32::NAN
+        } else {
+            detect::measure_fwhm_search(&out_img, &probe, 16, 0)
+        };
         if v.is_finite() && v > 0.0 {
             Some(v as f64)
         } else {
@@ -828,7 +1035,31 @@ pub fn run_job_with_progress(
         };
         let cpath = out_dir.join(format!("{stem}_autocrop.xisf"));
         xisf::write_xisf(&cpath, &sub, &cmeta).map_err(|e| format!("写裁边 XISF 失败: {e}"))?;
-        let (rv, rh, rw) = cropcover::crop_map(&rfield_img.d, out_img.w, y0, y1, x0, x1);
+        // The R support field lives on the frame/accumulation grid (cw×ch) while
+        // the crop box is in canvas coordinates (plan.w×plan.h).  Indexing the
+        // frame-grid map with the canvas width runs off the end of the slice
+        // (panic: "range start index out of range"), so scale the rectangle onto
+        // the R field's own grid when the two disagree.
+        let (ry0, ry1, rx0, rx1) =
+            if rfield_img.w == out_img.w && rfield_img.h == out_img.h {
+                (y0, y1, x0, x1)
+            } else {
+                let sx = rfield_img.w as f64 / out_img.w.max(1) as f64;
+                let sy = rfield_img.h as f64 / out_img.h.max(1) as f64;
+                let cy = |v: usize, n: usize, k: f64, up: bool| -> usize {
+                    let t = v as f64 * k;
+                    let r = if up { t.ceil() } else { t.floor() };
+                    (r.max(0.0) as usize).min(n)
+                };
+                (
+                    cy(y0, rfield_img.h, sy, false),
+                    cy(y1, rfield_img.h, sy, true),
+                    cy(x0, rfield_img.w, sx, false),
+                    cy(x1, rfield_img.w, sx, true),
+                )
+            };
+        let (ry1, rx1) = (ry1.max(ry0 + 1), rx1.max(rx0 + 1));
+        let (rv, rh, rw) = cropcover::crop_map(&rfield_img.d, rfield_img.w, ry0, ry1, rx0, rx1);
         let (nv, nh, nw) = cropcover::crop_map(&neff, out_img.w, y0, y1, x0, x1);
         let cr_path = out_dir.join(format!("{stem}_autocrop_R.npy"));
         let cn_path = out_dir.join(format!("{stem}_autocrop_neff.npy"));

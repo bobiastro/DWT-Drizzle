@@ -6,7 +6,7 @@
 
 /// Single source of truth for the release string: `dwt-rs --version`, the GUI
 /// about page and the GUI window title all read this constant.
-pub const VERSION: &str = "2.7.125-D";
+pub const VERSION: &str = "2.7.126-D";
 
 pub mod bggrad;
 pub mod cfa;
@@ -14,6 +14,7 @@ pub mod cropcover;
 pub mod detect;
 pub mod drizzle;
 pub mod drzrej;
+pub mod feat;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(not(feature = "gpu"))]
