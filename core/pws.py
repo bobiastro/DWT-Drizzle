@@ -4841,7 +4841,10 @@ def _run_group(frames: List[Path], sources: List[Path], p: PwsParams,
             # 变换补出 p6 表，让 p 表在 CPU 路径上同样存在：
             #   X = p0*(gx+0.5) + p1*(gy+0.5) + p2
             #   Y = p3*(gx+0.5) + p4*(gy+0.5) + p5
-            if (not _lsp_pmap) and isinstance(r_d, dict) and drz_plan is not None:
+            if (not _lsp_pmap) and int(getattr(p, 'crop', 0) or 0) > 0:
+                log('[LSPR] 帧域验证：--crop 路径没有可信的 p 表（画布原点被裁剪平移），'
+                    '本次只按叠加域判据')
+            if (not _lsp_pmap) and isinstance(r_d, dict) and drz_plan is not None and bool(drz_on) and int(getattr(p, 'crop', 0) or 0) == 0:
                 try:
                     _sp = float(drz_plan.get('s', 1.0))
                     _pox = float(drz_plan.get('ox', 0.0))
