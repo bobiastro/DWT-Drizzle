@@ -41,6 +41,7 @@ pub struct Params {
     pub cfa_debayer: String,
     pub cfa_weights: String,
     pub cache: bool,
+    pub cache_dir: String,
     pub rej_z: bool,
     pub max_share: String,
     pub ref_k: String,
@@ -113,6 +114,7 @@ impl Default for Params {
             cfa_debayer: "bilinear".into(),
             cfa_weights: "auto".into(),
             cache: true,
+            cache_dir: String::new(),
             rej_z: true,
             max_share: "0.25".into(),
             ref_k: "0".into(),
@@ -218,7 +220,7 @@ impl Params {
                 None => d,
             }
         };
-        let str_fields: [(&str, &mut String); 48] = [
+        let str_fields: [(&str, &mut String); 49] = [
             ("photos", &mut self.photos),
             ("out", &mut self.out),
             ("tag", &mut self.tag),
@@ -242,6 +244,7 @@ impl Params {
             ("frame", &mut self.frame),
             ("gpu", &mut self.gpu),
             ("tune_a", &mut self.tune_a),
+            ("cache_dir", &mut self.cache_dir),
             ("cfa", &mut self.cfa),
             ("cfa_debayer", &mut self.cfa_debayer),
             ("cfa_weights", &mut self.cfa_weights),
@@ -335,6 +338,7 @@ impl Params {
         put_s("frame", &self.frame);
         put_s("gpu", &self.gpu);
         put_s("tune_a", &self.tune_a);
+        put_s("cache_dir", &self.cache_dir);
         put_s("cfa", &self.cfa);
         put_s("cfa_debayer", &self.cfa_debayer);
         put_s("cfa_weights", &self.cfa_weights);
@@ -441,7 +445,7 @@ impl Params {
         c.kernel = self.kernel.clone();
         c.two_pass = self.two_pass;
         c.cache = self.cache;
-        c.cache_dir = String::new();
+        c.cache_dir = self.cache_dir.clone();
         c.psf_target = f32v(&self.psf_target, "PSF 目标")?;
         c.rej_gate = 1.0 / 3.0;
         c.drizzle = self.drizzle;
