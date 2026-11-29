@@ -886,10 +886,13 @@ fn run_driver() -> Result<(), String> {
         return run_cfadz(&a, files, center, &pat);
     }
     let deb = a.cfa_debayer.trim().to_ascii_lowercase();
-    if pattern.is_some() && !deb.is_empty() && deb != "bilinear" && deb != "plane" {
+    if pattern.is_some() && !deb.is_empty() && deb != "bilinear" && deb != "plane" && deb != "vng" {
         println!(
-            "[CFA] 拆色算法 {deb} 未实现（Rust 只有与 Python bilinear/plane 相同的 3×3 同色归一化插值）；改用 bilinear"
+            "[CFA] 拆色算法 {deb} 未实现（Rust 支持 bilinear/plane 的 3×3 同色归一化插值与 vng 的 dcraw VNG）；改用 bilinear"
         );
+    }
+    if pattern.is_some() && deb == "vng" {
+        println!("[CFA] 拆色算法 vng（dcraw vng_interpolate 移植：8 方向梯度、阈值取方向数、色差重建）");
     }
     let weights_mode = a.cfa_weights.trim().to_ascii_lowercase();
     let align_mode = a.cfa_align.trim().to_ascii_lowercase();
@@ -1822,9 +1825,12 @@ fn run_pipeline(    a: &Args,
     let mut sigmas: Vec<f32> = Vec::with_capacity(full.len());
     let mut mosaics: Vec<Img> = Vec::new();
     let raw = raw_cfa(a, ch);
+    let vng_debayer = pattern.is_some() && a.cfa_debayer.trim().eq_ignore_ascii_case("vng");
     if let (Some(pat), Some(c)) = (pattern, ch) {
         if raw {
             println!("[CFA] 通道 {c}：真 CFA 采样，只投 {c} 的原始格点（插值只用于测光/定心）");
+        } else if vng_debayer {
+            println!("[CFA] 通道 {c}：{pat} 相位拆分 + VNG 拆色（真样本保留，其余按色差重建）");
         } else {
             println!("[CFA] 通道 {c}：{pat} 相位拆分（真样本保留，其余按同色 3x3 归一均值填充）");
         }
@@ -1844,8 +1850,17 @@ fn run_pipeline(    a: &Args,
             let sky = median_strided(&d, 4);
             let sig = noise_sigma(&d);
             if let (Some(pat), Some(c)) = (pattern, ch) {
-                let plane = cfa::plane(&d, pat, c, y0, x0)
-                    .map_err(|e| format!("CFA plane {}: {e}", files[i].display()))?;
+                let plane = if vng_debayer {
+                    // See `cfa::debayer_vng`: dcraw `vng_interpolate`.  Only the
+                    // requested channel is materialised, but the bilinear base
+                    // still has to be built for the gradients, so a CFA run pays
+                    // the VNG cost once per channel.
+                    cfa::vng_plane(&d, pat, c, y0, x0)
+                        .map_err(|e| format!("CFA vng plane {}: {e}", files[i].display()))?
+                } else {
+                    cfa::plane(&d, pat, c, y0, x0)
+                        .map_err(|e| format!("CFA plane {}: {e}", files[i].display()))?
+                };
                 let mosaic = if raw { Some(d) } else { None };
                 Ok((plane, sky, sig, mosaic))
             } else {

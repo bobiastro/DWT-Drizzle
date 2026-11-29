@@ -542,8 +542,7 @@ mod tests {
 
     /// 面板上的控制项必须真的走到 `JobConfig`，不能只是存进 toml。
     #[test]
-    fn job_config_passes_wired_parameters_through() {
-        let mut p = Params::default();
+    fn job_config_passes_wired_parameters_through() {        let mut p = Params::default();
         p.snr_clip = "5".into();
         p.rej_z = false;
         p.rej_mode = "mad".into();
@@ -571,5 +570,21 @@ mod tests {
         assert_eq!(c.psf_target, 60.0);
         assert!(c.two_pass);
         assert_eq!(c.fwhm_max, 5.0);
+    }
+
+    /// 拆色算法要原样透传到后端：GUI 选了 vng，`JobConfig` 里就必须是 vng
+    /// （job.rs 只在 `!= "bilinear"` 时才拼 `--cfa-debayer`，所以这里同时锁住
+    /// 「默认值不会被误传」和「vng 不会被吞」两件事）。
+    #[test]
+    fn cfa_debayer_vng_survives_config_round_trip() {
+        assert_eq!(Params::default().cfa_debayer, "bilinear");
+        let mut p = Params::default();
+        p.cfa = "RGGB".into();
+        p.cfa_debayer = "vng".into();
+        let text = p.to_toml().unwrap();
+        assert!(text.contains("cfa_debayer = \"vng\""), "{text}");
+        let q = Params::from_toml(&text).unwrap();
+        assert_eq!(q.cfa_debayer, "vng");
+        assert_eq!(q.job_config().unwrap().cfa_debayer, "vng");
     }
 }

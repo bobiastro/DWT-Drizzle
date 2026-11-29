@@ -17,6 +17,12 @@ use crate::config::Params;
 use crate::license;
 use crate::theme;
 
+/// 「拆色算法」下拉的选项。 值与后端 `--cfa-debayer` 的取值一一对应：
+/// `bilinear` / `plane` 是 3×3 同色归一化插值，`vng` 是 dcraw
+/// `vng_interpolate` 移植（8 方向梯度 + 色差重建）。
+pub const CFA_DEBAYER_CHOICES: &[(&str, &str)] =
+    &[("bilinear", "双线性"), ("vng", "VNG（8 方向）"), ("superpixel", "2×2 合并")];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Common,
@@ -1046,8 +1052,8 @@ impl DrizzleApp {
                         ui,
                         "拆色算法",
                         &mut self.params.cfa_debayer,
-                        &[("bilinear", "双线性"), ("superpixel", "2×2 合并")],
-                        "双线性更锐；2×2 合并更稳",
+                        CFA_DEBAYER_CHOICES,
+                        "双线性更锐；VNG 抑制彩色拉链；2×2 合并更稳",
                     );
                     theme::choice_row(
                         ui,
@@ -1713,4 +1719,19 @@ fn filter_of(path: &Path) -> Option<String> {
         .nth(2)
         .filter(|v| v.len() == 1 && v.chars().all(|c| c.is_ascii_alphabetic()))
         .map(|v| v.to_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 后端 `--cfa-debayer` 认这三个值；下拉里缺一个就等于把功能藏起来。
+    #[test]
+    fn debayer_choices_cover_every_backend_mode() {
+        let vals: Vec<&str> = CFA_DEBAYER_CHOICES.iter().map(|(v, _)| *v).collect();
+        assert_eq!(vals, ["bilinear", "vng", "superpixel"]);
+        // 默认值必须仍是列表里的第一个，否则老配置读进来会显示成空白。
+        assert_eq!(Params::default().cfa_debayer, vals[0]);
+        assert!(CFA_DEBAYER_CHOICES.iter().any(|(v, label)| *v == "vng" && label.contains("VNG")));
+    }
 }
