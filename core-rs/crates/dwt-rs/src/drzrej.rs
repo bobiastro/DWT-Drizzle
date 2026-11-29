@@ -127,6 +127,12 @@ pub fn winsor_block_scale(
             for x in 0..w {
                 let p = y * w + x;
                 let v = f.d[p];
+                // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
+                // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
+                // 不改变排异语义。
+                if p >= wm.d.len() {
+                    continue;
+                }
                 if !(wm.d[p] > 0.0) || !v.is_finite() {
                     continue;
                 }
@@ -217,6 +223,12 @@ pub fn winsor_block_scale(
             for x in 0..w {
                 let p = y * w + x;
                 let v = f.d[p];
+                // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
+                // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
+                // 不改变排异语义。
+                if p >= wm.d.len() {
+                    continue;
+                }
                 if !(wm.d[p] > 0.0) || !v.is_finite() {
                     continue;
                 }
@@ -426,6 +438,10 @@ pub fn canvas_reject(
         for y in 0..f.h {
             let yc = y as f32 + 0.5;
             for x in 0..w {
+                // 边界守卫（同 winsor）：权重图比帧短时按「无样本」处理
+                if y * w + x >= wts[i].d.len() {
+                    continue;
+                }
                 let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
                     continue;
                 };
@@ -455,6 +471,10 @@ pub fn canvas_reject(
             let yc = y as f32 + 0.5;
             for x in 0..w {
                 let p = y * w + x;
+                // 同 winsor 的边界守卫：权重图比帧短时按「无权重」处理。
+                if p >= wm.d.len() {
+                    continue;
+                }
                 let wt = wm.d[p];
                 if wt <= 0.0 {
                     continue;
@@ -743,5 +763,41 @@ mod tests {
                 want * 100.0
             );
         }
+    }
+
+    /// 权重图比帧短一截时（`--cfa auto --crop 1200 --drizzle` 偶发的那次
+    /// `len is 1440000 but the index is 1440000`）两个 pass 都不许 panic，
+    /// 越界像素按「无权重」跳过。
+    #[test]
+    fn short_weight_buffer_does_not_panic() {
+        let (n, h, w) = (4usize, 40usize, 40usize);
+        let (frames, anchor) = noisy_stack(n, h, w, 100.0, 2.0);
+        let sims: Vec<Sim> = (0..n).map(|_| Sim::identity()).collect();
+        let plan = Plan { s: 1.0, ox: 0.0, oy: 0.0, w, h };
+        // 权重图比帧小 1 行：最后一行索引就会正好等于 `wm.d.len()`
+        let mut wts: Vec<Img> = frames
+            .iter()
+            .map(|f| {
+                let mut m = Img::new(f.w, f.h - 1);
+                m.apply(|_| 1.0);
+                m
+            })
+            .collect();
+        let sc = winsor_block_scale(&frames, &wts, &sims, plan, &anchor, 3.0);
+        let nf = sc.d.iter().filter(|v| v.is_finite()).count();
+        assert!(nf > 0, "blocks still get a scale");
+        let mut r = Img::new(plan.w, plan.h);
+        r.apply(|_| 0.0);
+        let rule = CanvasRule {
+            anchor: &anchor,
+            scale: &sc,
+            r: RGrid::Canvas(&r),
+            sky: 100.0,
+            kclip: 3.0,
+            rej_k: 3.0,
+            gate: 1.0 / 3.0,
+        };
+        let rate = canvas_reject(&frames, &mut wts, &sims, plan, &rule, 3);
+        assert!(rate.is_finite(), "reject rate must stay finite, got {rate}");
     }
 }

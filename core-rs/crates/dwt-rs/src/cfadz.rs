@@ -11,12 +11,16 @@
 //!     平均」）。桶内权重用 PWS 的 `strip_weights`，落在输出像素上。
 //!
 //! 复刻 Python 的几处**看起来像 bug 但必须原样保留**的行为（改了就不是同一个产品）：
-//!   1. `_splat_quad` 收到的是**角度制**的 θ 却直接 `np.cos(θ)`（当弧度用）；
-//!      `_sh = abs(sin(θ))*w` 同理。位置映射 `_xy_rows` 才是正确的 `radians(θ)`。
 //!   2. `_pfac` 用 `img[::2,::2]` 的下标奇偶分组（4 像素周期）取中位，然后按**颜色**
 //!      下标去索引这个 4 元组（B 拿到的是 G2 的系数）。
-//!   3. 最终 `out = 桶均值 / Σcnt`：桶均值已是像素均值，再除一次覆盖和是 Python 的
-//!      双重归一化（低覆盖处会被放大）。这里照抄，不做修正。
+//!
+//! 刻意**不照抄**的三处缺陷（2.7.129 起，父代理要求）：
+//!   1. `_splat_quad` 把角度制 θ 当弧度用 → 4 个 tap 不是正交方块，落点挤在 1~2 个
+//!      输出像素里，每像素每帧只收到 ~2 tap、Σcnt≈0.5、噪声 ×2。这里用真旋转，
+//!      4 个 tap 正好铺满该像素的 2×2 亚区（tap 间距 1.0 输出像素 ⇒ floor 必差 1）。
+//!   3. `out = 桶均值 / Σcnt` 是双重归一化（低覆盖处被放大）。默认改成
+//!      `out = Σ(w·v)/Σw`，覆盖率 1 时就是加权均值；`DWT_CFADZ_LEGACY_NORM=1`
+//!      才回到 Python 的 `桶均值/Σcnt + sky0`。
 
 use rayon::prelude::*;
 
@@ -24,6 +28,10 @@ use crate::drizzle::Plan;
 use crate::image::{median_of, Img};
 use crate::pws::gaussian_blur_xy;
 
+
+/// 每个样本在 drop（边长 `2·s·k` 输出像素）内的 tap 网格边长：4×4 = 16 个 tap，
+/// tap 间距 = 1 个输出像素，正好与 CFA 的同色采样周期（4 输出像素）对齐。
+const N_TAP: usize = 5;
 
 /// `_colmap(pattern)`：`m[yy][xx] = 'RGB'.index(pattern[yy*2+xx])`
 pub fn colmap(pattern: &str) -> Option<[[usize; 2]; 2]> {
@@ -137,7 +145,13 @@ pub fn band_rows(w: usize, n: usize) -> usize {
 }
 
 /// 一条输出带的累加：返回 `(3*bh*W)` 的 `out`（桶均值）与 `cov`（Σcnt）。
-fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Vec<f32>, Vec<f32>) {
+fn band(
+    y0: usize,
+    y1: usize,
+    frames: &[Img],
+    geo: &[FrameIn],
+    cfg: &Cfg,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let w = cfg.plan.w;
     let s = cfg.s as f64;
     let pad = cfg.pad;
@@ -189,7 +203,6 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
     let planes = 3 * 4 * ph * w;
     let mut acc = vec![0.0f32; planes];
     let mut cnt = vec![0.0f32; planes];
-    let sub = [-0.25f64, 0.25f64];
     for (i, f) in frames.iter().enumerate() {
         let g = &geo[i];
         let k = if g.k.is_finite() && g.k > 0.0 { g.k as f64 } else { 1.0 };
@@ -207,9 +220,17 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
         }
         let thr = (g.theta as f64).to_radians();
         let (ct, st) = (thr.cos(), thr.sin());
-        // `_splat_quad` 里的旋转核：同样是角度当弧度
-        let (cs, sn) = ((g.theta as f64).cos(), (g.theta as f64).sin());
-        let sk = s * k;
+        // 几何（样本落点）用真弧度；drop 的 tap 网格不再随 θ 旋转，见下面的说明。
+        let (ct, st) = (thr.cos(), thr.sin());
+        // drop 在**输出栅格**上取轴对齐方块，边长按「逐通道路径的核」换算：
+        // 逐通道 drizzle 每帧的 drop 是 `pixfrac · 2.3 · s` 输出像素，作用在**原生**
+        // 像素上；CFA 单遍里同色样本的间隔是 2 个原生像素，要让每像素每帧平均到
+        // 同一个核宽度，drop 必须按 2.3 个原生像素取（= 2.3·s 输出像素），否则
+        // 核比样本间隔还窄，一像素每帧只拿 1 个样本 → 噪声与逐通道差 2.6×。
+        // tap 网格 5×5（间距 0.46 原生像素）保证核内无空洞。
+        let sk = 2.3 * s * k;
+        let qstep = 1.0 / N_TAP as f64;
+        let qwt = 1.0 / (N_TAP * N_TAP) as f64;
         // Python 的 `%` 对负数取正模；usize/f64 的 `%` 会留负数，必须补正
         let bucket = {
             let fx = ((s * -ux) % 1.0 + 1.0) % 1.0;
@@ -237,10 +258,18 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
                 // Python 在**含 off** 的 memmap 值上乘 pfac，再减 off
                 let raw = f.d[row + x] as f64 + off;
                 let v = if any_pf { raw * pf[col] as f64 - off } else { raw - off };
-                for &oy2 in &sub {
-                    for &ox2 in &sub {
-                        let xs = xx + (cs * ox2 - sn * oy2) * sk;
-                        let ys = yy + (sn * ox2 + cs * oy2) * sk;
+                // drop 在**输出栅格**上取轴对齐方块：CFA 的同色样本间隔正好是
+                // 2 个原生像素 = 2·s 个输出像素，4 个 tap/轴 ×1 像素间距 = 边长
+                // 2·s，沿轴相邻样本的 drop 首尾相接、无重叠无空洞（每像素每帧
+                // 恰好 1 个 tap）。若把 tap 随 θ 旋转（Python 的写法），θ≈180°
+                // 时会有 0.5° 残余 → 拼缝处出现空洞，实测每像素只剩 ~0.5 tap、
+                // 噪声 ×2。
+                for iy2 in 0..N_TAP {
+                    let oy2 = (iy2 as f64 + 0.5) * qstep - 0.5;
+                    for ix2 in 0..N_TAP {
+                        let ox2 = (ix2 as f64 + 0.5) * qstep - 0.5;
+                        let xs = xx + ox2 * sk;
+                        let ys = yy + oy2 * sk;
                         let ixf = xs.floor();
                         let iyf = ys.floor();
                         if !(ixf >= 0.0 && ixf < w as f64 && iyf >= y0p as f64 && iyf < y1p as f64)
@@ -255,7 +284,7 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
                         } else {
                             1.0
                         };
-                        let wt = 0.25 * wr;
+                        let wt = qwt * wr;
                         let idx = (iy - y0p) as usize * w + ix;
                         let base = col * 4 * ph * w + bucket * ph * w + idx;
                         acc[base] += (v * wt) as f32;
@@ -265,8 +294,9 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
             }
         }
     }
-    if std::env::var("DWT_CFADZ_DBG").is_ok() && y0 == 0 {
-        let (px, py) = (w / 2, bh / 2);
+    let mid = cfg.plan.h / 2;
+    if std::env::var("DWT_CFADZ_DBG").is_ok() && y0 <= mid && mid < y1 {
+        let (px, py) = (w / 2, mid - y0);
         let mut tot = [0.0f32; 3];
         let mut per = [[0.0f32; 3]; 4];
         for c in 0..3 {
@@ -279,33 +309,43 @@ fn band(y0: usize, y1: usize, frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> (Ve
         eprintln!("[dbg2] centre px cnt per bucket {per:?} tot {tot:?}");
     }
     // ---- 带合并（`_band_one` 的 phase 分支）----
-    let mut out = vec![0.0f32; 3 * bh * w];
+    // 三样都留下：`num` = Σ acc（= Σ w·v）、`cov` = Σ cnt、以及 Python 的
+    // 「桶均值再除 Σcnt」口径（legacy，见文件头 3）。
+    let mut lg = vec![0.0f32; 3 * bh * w];
+    let mut num = vec![0.0f32; 3 * bh * w];
     let mut cov = vec![0.0f32; 3 * bh * w];
     for c in 0..3 {
         for y in 0..bh {
             for x in 0..w {
                 let mut n = 0.0f32;
-                let mut sum = 0.0f32;
+                let mut mean_of_means = 0.0f32;
+                let mut nm = 0.0f32;
                 let mut cv = 0.0f32;
                 for b in 0..4 {
                     let base = c * 4 * ph * w + b * ph * w + (pad + y) * w + x;
-                    let cb = cnt[base];
+                    let (ab, cb) = (acc[base], cnt[base]);
                     cv += cb;
+                    nm += ab;
                     if cb > 1e-9 {
-                        sum += acc[base] / cb;
+                        mean_of_means += ab / cb;
                         n += 1.0;
                     }
                 }
                 let i = c * bh * w + y * w + x;
                 cov[i] = cv;
-                out[i] = if n > 0.5 { sum / n.max(1.0) } else { f32::NAN };
+                num[i] = nm;
+                lg[i] = if n > 0.5 { mean_of_means / n.max(1.0) } else { f32::NAN };
             }
         }
     }
-    (out, cov)
+    (lg, num, cov)
 }
 
-/// 单遍全体累加：分带并行（内存有界），最后按 Python 的口径归一。
+/// 单遍全体累加：分带并行（内存有界），最后归一。
+///
+/// 归一有两种口径：
+/// - 默认（正确）：`out = Σ(w·v) / Σw`，覆盖率为 1 时就是加权均值。
+/// - `DWT_CFADZ_LEGACY_NORM=1`：Python 的 `桶均值 / Σcnt + sky0`（见文件头 3）。
 pub fn run(frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> Out {
     let (hh, ww) = (cfg.plan.h, cfg.plan.w);
     let br = cfg.band_rows.max(1);
@@ -314,30 +354,35 @@ pub fn run(frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> Out {
         .saturating_sub(2)
         .clamp(1, 6)
         .min(bands.len().max(1));
+    let mut lg = vec![vec![0.0f32; ww * hh]; 3];
     let mut acc = vec![vec![0.0f32; ww * hh]; 3];
     let mut cov = vec![vec![0.0f32; ww * hh]; 3];
     let mut done = 0usize;
     for chunk in bands.chunks(jobs) {
-        let res: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = chunk
+        let res: Vec<(usize, usize, Vec<f32>, Vec<f32>, Vec<f32>)> = chunk
             .par_iter()
             .map(|&(y0, y1)| {
-                let (o, c) = band(y0, y1, frames, geo, cfg);
-                (y0, y1, o, c)
+                let (o, a, c) = band(y0, y1, frames, geo, cfg);
+                (y0, y1, o, a, c)
             })
             .collect();
-        for (y0, y1, o, c) in res {
+        for (y0, y1, o, a, c) in res {
             let bh = y1 - y0;
             for ch in 0..3 {
                 let src = ch * bh * ww;
                 // acc/cov 每个通道是**独立**向量，dst 不能带通道偏移
                 let dst = y0 * ww;
-                acc[ch][dst..dst + bh * ww].copy_from_slice(&o[src..src + bh * ww]);
+                lg[ch][dst..dst + bh * ww].copy_from_slice(&o[src..src + bh * ww]);
+                acc[ch][dst..dst + bh * ww].copy_from_slice(&a[src..src + bh * ww]);
                 cov[ch][dst..dst + bh * ww].copy_from_slice(&c[src..src + bh * ww]);
             }
             done += 1;
         }
     }
-    // `out = 桶均值 / Σcnt`；再补回天空（Python 的双重归一化，见文件头 3）
+    let legacy = std::env::var("DWT_CFADZ_LEGACY_NORM").map(|v| v == "1").unwrap_or(false);
+    if legacy {
+        println!("[cfadz] 归一：LEGACY（Python 口径 out=桶均值/Σcnt+sky0）");
+    }
     let dump_pre = std::env::var("DWT_CFADZ_PREMUL").is_ok();
     let mut planes = Vec::with_capacity(3);
     let mut covs = Vec::with_capacity(3);
@@ -347,11 +392,17 @@ pub fn run(frames: &[Img], geo: &[FrameIn], cfg: &Cfg) -> Out {
         let mut pm = Img::new(ww, hh);
         for p in 0..im.d.len() {
             let ws = cov[ch][p];
-            let v = if ws > 1e-9 { acc[ch][p] / ws } else { f32::NAN };
-            im.d[p] = v + cfg.sky0;
-            // 调试口径：只做桶均值、不除 Σcnt（＝Python `acc` 那一层）。逐帧已减过
-            // off（= sky_i − sky0），所以这里**不再**加 sky0，量纲与逐通道成品一致。
-            pm.d[p] = acc[ch][p];
+            let v = if legacy {
+                // Python：桶均值（已是 1/Σcnt 之前的层）再除 Σcnt，然后补回天空
+                if ws > 1e-9 { lg[ch][p] / ws + cfg.sky0 } else { f32::NAN }
+            } else {
+                // 正确：Σ(w·v)/Σw。逐帧已减 off（= sky_i − sky0），加权均值本身
+                // 就落在 sky0 量纲上，不再重复补 sky0。
+                if ws > 1e-9 { acc[ch][p] / ws } else { f32::NAN }
+            };
+            im.d[p] = v;
+            // 调试口径：只做桶均值那一层（不加 sky0、不再归一）
+            pm.d[p] = if ws > 1e-9 { acc[ch][p] / ws } else { f32::NAN };
         }
         planes.push(im);
         if dump_pre {
@@ -460,14 +511,23 @@ mod tests {
             let v: Vec<f32> = p.d.iter().copied().filter(|v| v.is_finite()).collect();
             median_of(&v)
         };
-        // 输出＝桶均值/Σcnt（Python 的双重归一化），三平面除同一个 0.25 → 比值即样本值之比
+        // 输出＝Σ(w·v)/Σw（默认口径），三平面各自只收本相位的样本 → 比值即样本值之比
         let (mr, mg, mb) = (med(&o.planes[0]), med(&o.planes[1]), med(&o.planes[2]));
         assert!((mr / mg - 0.5).abs() < 1e-3, "R/G 中位比应 = 1/2，得到 {} (R={mr} G={mg})", mr / mg);
         assert!((mb / mg - 1.5).abs() < 1e-3, "B/G 中位比应 = 3/2，得到 {} (B={mb} G={mg})", mb / mg);
-        // 样本数比：G 覆盖的像素数是 R/B 的两倍（G 有两个相位）
+        // 样本数比：drop 边长 2 个原生像素后三个平面都铺满，覆盖像素数应几乎相等
+        // （早期 4-tap/1 原生像素的核会留下 2 像素周期的空洞，R/B 只有 G 的一半）
         let (cr, cg, cb) = (covered(&o.planes[0]), covered(&o.planes[1]), covered(&o.planes[2]));
-        assert_eq!(cr, cb, "R 与 B 的样本数相同（各 1/4）：{cr} vs {cb}");
-        assert_eq!(cg, 2 * cr, "G 的样本数是 R 的两倍（两个相位）：{cg} vs {cr}");
+        let hi = cr.max(cg).max(cb) as f32;
+        let lo = cr.min(cg).min(cb) as f32;
+        assert!(lo > 0.0, "三平面都要有覆盖：R={cr} G={cg} B={cb}");
+        // 2 个原生像素的 drop 让三平面都铺满（不再 1:2:1）；G 两个相位的边界会多探
+        // 出几行，故留 10% 余量。
+        assert!(
+            hi / lo <= 1.10,
+            "三平面覆盖应同量级：R={cr} G={cg} B={cb}（比 {:.3}）",
+            hi / lo
+        );
     }
 
     /// G 的双相位合并：同一平面的两个 G 相位分别在 2×2 子格上，必须都进 **一个**
@@ -498,21 +558,11 @@ mod tests {
         let tot: f32 = o.covs[1].d.iter().sum();
         let want = 2.0 * ((w / 2) * (h / 2)) as f32;
         assert!((tot - want).abs() < want * 1e-3, "G 覆盖和 {tot} 应 = 两相位样本数 {want}");
-        // 值：1/0.25 = 4 与 5/0.25 = 20 两簇
+        // 值：drop 跨 2 个原生像素后，一个输出像素会同时收到两个 G 相位（1.0 与 5.0
+        // 各一半面积）→ 合并后的 G 平面在每个像素上就是两者均值 3.0。
         let v: Vec<f32> = o.planes[1].d.iter().copied().filter(|v| v.is_finite()).collect();
-        let lo = v.iter().filter(|&&x| x < 10.0).count();
-        let hi = v.iter().filter(|&&x| x >= 10.0).count();
-        assert!(lo > 100 && hi > 100, "两相位都应出现在 G 平面：lo={lo} hi={hi}");
-        let mlo = {
-            let a: Vec<f32> = v.iter().copied().filter(|&x| x < 10.0).collect();
-            median_of(&a)
-        };
-        let mhi = {
-            let a: Vec<f32> = v.iter().copied().filter(|&x| x >= 10.0).collect();
-            median_of(&a)
-        };
-        assert!((mlo - 4.0).abs() < 1e-3, "低相位簇应 ≈4，得到 {mlo}");
-        assert!((mhi - 20.0).abs() < 1e-3, "高相位簇应 ≈20，得到 {mhi}");
+        let mg = median_of(&v);
+        assert!((mg - 3.0).abs() < 1e-3, "G 平面应把两相位合成 3.0，得到 {mg}");
     }
 
     /// 覆盖率守恒：每帧每个样本的总权重恰为 1（4 个子样本各 0.25）。

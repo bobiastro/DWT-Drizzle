@@ -1572,6 +1572,22 @@ fn run_cfadz(
         sky0,
     };
     let out = dwt_rs::cfadz::run(&frames, &fgeo, &cfg);
+    if let Ok(dir) = std::env::var("DWT_CFADZ_DUMPCNT") {
+        for (ch, c) in ["R", "G", "B"].iter().enumerate() {
+            let p = std::path::Path::new(&dir).join(format!("cnt_{c}.bin"));
+            let mut buf: Vec<u8> = Vec::with_capacity(out.covs[ch].d.len() * 4);
+            for v in &out.covs[ch].d {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = std::fs::write(&p, &buf);
+        }
+        eprintln!(
+            "[dbg] cnt dumped to {dir}  {}x{} ({} floats)",
+            out.covs[0].w,
+            out.covs[0].h,
+            out.covs[0].d.len()
+        );
+    }
     println!(
         "[CFA-DZ] 累加 {} 带（{br} 行/带，pad {pad}）  {:.1}s  剔除率 0.000%（phase 模式不做排异，Python 同）",
         out.bands,
