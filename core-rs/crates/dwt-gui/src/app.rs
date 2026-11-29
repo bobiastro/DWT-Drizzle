@@ -17,11 +17,13 @@ use crate::config::Params;
 use crate::license;
 use crate::theme;
 
-/// 「拆色算法」下拉的选项。 值与后端 `--cfa-debayer` 的取值一一对应：
-/// `bilinear` / `plane` 是 3×3 同色归一化插值，`vng` 是 dcraw
-/// `vng_interpolate` 移植（8 方向梯度 + 色差重建）。
-pub const CFA_DEBAYER_CHOICES: &[(&str, &str)] =
-    &[("bilinear", "双线性"), ("vng", "VNG（8 方向）"), ("superpixel", "2×2 合并")];
+/// 「拆色算法」下拉的选项。 值是后端 `--cfa-debayer` 真正实现了的两种：
+/// `bilinear`（3×3 同色归一化插值）与 `vng`（dcraw `vng_interpolate` 移植，
+/// 8 方向梯度 + 色差重建）。
+///
+/// `superpixel`（2×2 合并）在 2.7.132-D 移除：后端从来没有实现它，一直在
+/// 静默回落到 bilinear，下拉里留着等于给用户一个假的省噪声选项。
+pub const CFA_DEBAYER_CHOICES: &[(&str, &str)] = &[("bilinear", "双线性"), ("vng", "VNG（8 方向）")];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -1053,7 +1055,7 @@ impl DrizzleApp {
                         "拆色算法",
                         &mut self.params.cfa_debayer,
                         CFA_DEBAYER_CHOICES,
-                        "双线性更锐；VNG 抑制彩色拉链；2×2 合并更稳",
+                        "双线性更锐；VNG 抑制彩色拉链（更慢）",
                     );
                     theme::choice_row(
                         ui,
@@ -1725,13 +1727,18 @@ fn filter_of(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 后端 `--cfa-debayer` 认这三个值；下拉里缺一个就等于把功能藏起来。
+    /// 下拉必须恰好是后端实现了的两种（`CFA_DEBAYER_CHOICES` 锁死）：
+    /// 少一个就是把功能藏起来，多一个就是给用户一个后端会静默回落的假选项
+    /// （`superpixel` 2.7.132-D 已删）。
     #[test]
-    fn debayer_choices_cover_every_backend_mode() {
+    fn debayer_choices_match_backend_modes() {
         let vals: Vec<&str> = CFA_DEBAYER_CHOICES.iter().map(|(v, _)| *v).collect();
-        assert_eq!(vals, ["bilinear", "vng", "superpixel"]);
+        assert_eq!(vals, ["bilinear", "vng"]);
+        assert!(!vals.iter().any(|v| *v == "superpixel"), "superpixel 已移除");
         // 默认值必须仍是列表里的第一个，否则老配置读进来会显示成空白。
         assert_eq!(Params::default().cfa_debayer, vals[0]);
         assert!(CFA_DEBAYER_CHOICES.iter().any(|(v, label)| *v == "vng" && label.contains("VNG")));
+        // 空标签会让 choice_row 画出一个看不见的按钮。
+        assert!(CFA_DEBAYER_CHOICES.iter().all(|(_, label)| !label.trim().is_empty()));
     }
 }

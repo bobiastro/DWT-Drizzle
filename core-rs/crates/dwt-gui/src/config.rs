@@ -297,6 +297,11 @@ impl Params {
         if let Some(v) = get("cfa_drizzle_scale") {
             self.cfa_drizzle_scale = v;
         }
+        // 老配置里可能存着 `superpixel`（2.7.132-D 已从下拉移除）。不映射回
+        // bilinear 的话，`choice_row` 一个按钮都选不中，界面上看起来像「没设」。
+        if self.cfa_debayer.trim().eq_ignore_ascii_case("superpixel") {
+            self.cfa_debayer = "bilinear".into();
+        }
         self.drizzle = get_bool("drizzle", self.drizzle);
         self.native_1x = get_bool("native_1x", self.native_1x);
         self.aligned = get_bool("aligned", self.aligned);
@@ -586,5 +591,19 @@ mod tests {
         let q = Params::from_toml(&text).unwrap();
         assert_eq!(q.cfa_debayer, "vng");
         assert_eq!(q.job_config().unwrap().cfa_debayer, "vng");
+    }
+
+    /// 老配置里的 `superpixel` 必须落到 bilinear：它已经不在下拉里，原样留着
+    /// 会让 `choice_row` 一个都不选中（后端本来也只会回落到 bilinear）。
+    #[test]
+    fn legacy_superpixel_config_falls_back_to_bilinear() {
+        let mut p = Params::default();
+        p.cfa = "RGGB".into();
+        p.cfa_debayer = "superpixel".into();
+        let text = p.to_toml().unwrap();
+        assert!(text.contains("cfa_debayer = \"superpixel\""));
+        let q = Params::from_toml(&text).unwrap();
+        assert_eq!(q.cfa_debayer, "bilinear");
+        assert!(crate::app::CFA_DEBAYER_CHOICES.iter().any(|(v, _)| *v == q.cfa_debayer));
     }
 }

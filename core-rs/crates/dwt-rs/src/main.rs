@@ -26,6 +26,12 @@ use dwt_rs::xisf::{
 };
 
 const EXPTIME_REF: f64 = 300.0;
+
+/// `--cfa-debayer` 真正实现了的拆色算法。`superpixel`（2×2 合并）在
+/// 2.7.132-D 移除：后端从来没有实现它，只会静默回落 bilinear。GUI 的
+/// 下拉（`dwt_gui::app::CFA_DEBAYER_CHOICES`）与这里是同一份口径，两边各
+/// 有一个单测盯着，改一处不改另一处会直接测试失败。
+const CFA_DEBAYER_CHOICES: [&str; 2] = ["bilinear", "vng"];
 const A_SHARP: f32 = 20.0;
 const REJ_K: f32 = 3.5;
 /// `snr_clip`：S 权重限幅（Python 默认 3.0，与 `rej_gate` 无关）
@@ -612,6 +618,11 @@ parity flags (Python 2.7.123-D semantics):
   --cache-dir D   cache directory (default $DWT_CACHE_DIR or ~/.dwt-cache).
   --frames-dir D  write the prepared frames to D/pws_frames_*.dat and read back.
   --keep-frames   keep that .dat after the run.
+  --cfa-debayer M CFA channel split: bilinear (default, 3x3 same-colour
+                  normalised interpolation) or vng (dcraw vng_interpolate port:
+                  8-direction gradients + colour-difference reconstruction).
+                  `superpixel` was removed in 2.7.132-D — it never existed in
+                  the Rust core and silently fell back to bilinear.
   --c-star N      stars per frame used for the C measurement (0 = all).
   -V, --version   print the release string and exit.";
 
@@ -886,9 +897,17 @@ fn run_driver() -> Result<(), String> {
         return run_cfadz(&a, files, center, &pat);
     }
     let deb = a.cfa_debayer.trim().to_ascii_lowercase();
-    if pattern.is_some() && !deb.is_empty() && deb != "bilinear" && deb != "plane" && deb != "vng" {
+    if pattern.is_some() && deb == "superpixel" {
         println!(
-            "[CFA] 拆色算法 {deb} 未实现（Rust 支持 bilinear/plane 的 3×3 同色归一化插值与 vng 的 dcraw VNG）；改用 bilinear"
+            "[CFA] 拆色算法 superpixel 在 2.7.132-D 移除（2×2 合并会把 CFA 并成半分辨率，后端一直回落到 bilinear）；改用 bilinear"
+        );
+    } else if pattern.is_some()
+        && !deb.is_empty()
+        && deb != "plane"
+        && !CFA_DEBAYER_CHOICES.contains(&deb.as_str())
+    {
+        println!(
+            "[CFA] 拆色算法 {deb} 未实现（Rust 支持 bilinear 的 3×3 同色归一化插值与 vng 的 dcraw VNG）；改用 bilinear"
         );
     }
     if pattern.is_some() && deb == "vng" {
@@ -3619,23 +3638,37 @@ fn run_pipeline(    a: &Args,
     }
 
     // ---- diagnostic maps --------------------------------------------------
-    // Python keeps the R support field at (at most) half resolution and zooms it
-    // to the canvas at the very end (`core/pws.py:4289`,
-    // `np.clip(ndimage.zoom(R,2,order=1)[:H,:W],0,1)`).  The accumulation grid
-    // *is* that half grid, so resample here before the maps, the crop search and
-    // the shared-run export read it.  With `--crop` the R field still covers the
-    // whole grid (its rows are indexed by input pixels — cropping it first would
-    // shift every weight), so it goes through the *uncropped* canvas and is then
-    // cut with the same rectangle the stack took, as Python slices `R` together
-    // with `Stk` at save time (`core/pws.py:5377`).
-    let rfield = match (plan_full, win) {
+    // `rfield` is the R support field *and* the drizzle weight map: the scatter
+    // reads it as `wmap[y * fw + x]` with `fw = frame.w` (drizzle.rs:579) and
+    // `strip_weights_ext` sized every weight image from it, so it always lives on
+    // the **input-pixel** grid -- never on the canvas, never cropped.  `--crop`
+    // only moves the output window; cutting this field handed the next CFA
+    // channel a 400x400 slice while the frames were still 3840x2160 wide, which
+    // is exactly the `len 160000 but index ~4.2e6` panic (index = y * fw + x).
+    //
+    // The maps below are a *separate copy*.  Python keeps the support field at
+    // (at most) half resolution and zooms it to the canvas at the very end
+    // (`core/pws.py:4289`, `np.clip(ndimage.zoom(R,2,order=1)[:H,:W],0,1)`), then
+    // slices it together with `Stk` (`core/pws.py:5377`): resample through the
+    // *uncropped* canvas and cut the same rectangle the stack took.
+    let weight_field = rfield;
+    let rmap = match (plan_full, win) {
         (Some(pf0), Some((wy, wx))) => {
-            let full = if rfield.w == pf0.w && rfield.h == pf0.h {
-                rfield
-            } else if grid_g > 1 {
-                dwt_rs::drizzle::upsample_linear(&rfield, &pf0, grid_g)
+            // `grid_g` is the coarsening *inside* the canvas, so it is not the
+            // zoom factor: with `--drizzle-scale 2` the field is 3840x2160 while
+            // `pf0` is 7680x4320 and `grid_g` is 1.  Take the factor from the two
+            // grids themselves.
+            let g = if weight_field.w > 0 && pf0.w >= weight_field.w {
+                (pf0.w / weight_field.w).max(1)
             } else {
-                rfield
+                1
+            };
+            let full = if weight_field.w == pf0.w && weight_field.h == pf0.h {
+                weight_field.clone()
+            } else if g > 1 {
+                dwt_rs::drizzle::upsample_linear(&weight_field, &pf0, g)
+            } else {
+                weight_field.clone()
             };
             if full.w >= wx + image.w && full.h >= wy + image.h {
                 full.crop(wx, wy, image.w, image.h)
@@ -3643,14 +3676,27 @@ fn run_pipeline(    a: &Args,
                 full
             }
         }
-        _ => if grid_g > 1 && (rfield.w != image.w || rfield.h != image.h) {
+        _ => if grid_g > 1 && (weight_field.w != image.w || weight_field.h != image.h) {
             dwt_rs::drizzle::upsample_linear(
-                &rfield,
+                &weight_field,
                 &Plan { s: 1.0, ox: 0.0, oy: 0.0, w: image.w, h: image.h },
                 grid_g,
             )
+        } else if weight_field.w == image.w && weight_field.h == image.h {
+            weight_field.clone()
         } else {
-            rfield
+            // no `--crop`: the field is on the frame/accum grid, the product on
+            // the canvas -- resample so the diagnostic maps keep its geometry
+            let g = if weight_field.w > 0 && image.w >= weight_field.w {
+                (image.w / weight_field.w).max(1)
+            } else {
+                1
+            };
+            dwt_rs::drizzle::upsample_linear(
+                &weight_field,
+                &Plan { s: 1.0, ox: 0.0, oy: 0.0, w: image.w, h: image.h },
+                g,
+            )
         },
     };
     // Python writes the quarter-resolution maps and the weights table on every
@@ -3662,8 +3708,8 @@ fn run_pipeline(    a: &Args,
             write_npy_f32(&a.out.join(format!("{stem}_ncov_q4.npy")), &q, qh, qw)?;
         }
     }
-    if rfield.d.len() == image.d.len() {
-        let (q, qh, qw) = dwt_rs::cropcover::q4_mean(&rfield.d, image.h, image.w);
+    if rmap.d.len() == image.d.len() {
+        let (q, qh, qw) = dwt_rs::cropcover::q4_mean(&rmap.d, image.h, image.w);
         if qh > 0 {
             write_npy_f32(&a.out.join(format!("{stem}_R_q4.npy")), &q, qh, qw)?;
         }
@@ -3675,8 +3721,8 @@ fn run_pipeline(    a: &Args,
         }
     }
     if a.save_aux {
-        if rfield.d.len() == image.d.len() {
-            write_npy_f32(&a.out.join(format!("{stem}_R.npy")), &rfield.d, rfield.h, rfield.w)?;
+        if rmap.d.len() == image.d.len() {
+            write_npy_f32(&a.out.join(format!("{stem}_R.npy")), &rmap.d, rmap.h, rmap.w)?;
         }
         if neff.len() == image.d.len() {
             write_npy_f32(&a.out.join(format!("{stem}_neff.npy")), &neff, image.h, image.w)?;
@@ -3723,8 +3769,8 @@ fn run_pipeline(    a: &Args,
                 };
                 let cpath = a.out.join(format!("{stem}_autocrop.xisf"));
                 write_xisf(&cpath, &sub, &cmeta)?;
-                if rfield.d.len() == image.d.len() {
-                    let (v, vh, vw) = dwt_rs::cropcover::crop_map(&rfield.d, image.w, y0, y1, x0, x1);
+                if rmap.d.len() == image.d.len() {
+                    let (v, vh, vw) = dwt_rs::cropcover::crop_map(&rmap.d, image.w, y0, y1, x0, x1);
                     write_npy_f32(&a.out.join(format!("{stem}_autocrop_R.npy")), &v, vh, vw)?;
                 }
                 if neff.len() == image.d.len() {
@@ -3771,8 +3817,8 @@ fn run_pipeline(    a: &Args,
                 );
                 write_npy_f32(&a.out.join(format!("{stem}_1x_neff.npy")), &nb.d, nb.h, nb.w)?;
             }
-            if rfield.d.len() == image.d.len() {
-                let rb = dwt_rs::feat::block_mean(&rfield, fx);
+            if rmap.d.len() == image.d.len() {
+                let rb = dwt_rs::feat::block_mean(&rmap, fx);
                 write_npy_f32(&a.out.join(format!("{stem}_1x_R.npy")), &rb.d, rb.h, rb.w)?;
             }
         } else {
@@ -3831,7 +3877,7 @@ fn run_pipeline(    a: &Args,
             s,
             fwhms,
             star_grow,
-            rfield: rfield.clone(),
+            rfield: weight_field.clone(),
             probe,
             stars,
         })
@@ -4270,6 +4316,16 @@ mod nan_sort_tests {
         assert_eq!(a.c_star, 64);
         assert!(a.cache);
         assert_eq!(a.cfa_grid.as_deref(), Some("shared"));
+    }
+
+    /// `--cfa-debayer` 的合法值只有 bilinear / vng；`superpixel` 必须已经不在
+    /// 列表里（GUI 下拉与这里是同一份口径，见 dwt-gui/src/app.rs 的同名单测）。
+    #[test]
+    fn cfa_debayer_choices_are_bilinear_and_vng_only() {
+        assert_eq!(CFA_DEBAYER_CHOICES, ["bilinear", "vng"]);
+        assert!(!CFA_DEBAYER_CHOICES.contains(&"superpixel"));
+        // 默认值必须落在合法列表里，否则默认跑一次就会打印「未实现」。
+        assert!(CFA_DEBAYER_CHOICES.contains(&Args::default().cfa_debayer.as_str()));
     }
 
     /// 全是 NaN 也不能崩，并且保持原顺序（全序下互相相等，稳定排序）。
