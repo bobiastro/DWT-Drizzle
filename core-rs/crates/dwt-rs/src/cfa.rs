@@ -524,6 +524,107 @@ pub fn merge_rgb(
     Ok((out, stats))
 }
 
+/// 单遍 CFA drizzle 专用的合成准备。
+///
+/// 与逐通道路径不同，cfadz 的三平面是**互补覆盖**的：在 2× 输出栅格上 R 样本
+/// 只落在每 4 像素一格的亚区里，B 落在对角的那一格，同一像素通常只有 R 或只有 B。
+/// `merge_rgb` 的「三通道共同覆盖」判据会把整幅打成 NaN（实测 4 帧 crop600 时
+/// 99.9994%），所以这里先把每个平面的空洞按邻域扩散补上（最多 `rounds` 层，8 邻域
+/// 均值），再对「某通道仍无数据但其它通道有」的像素用有数据通道的均值做中性填充。
+/// 只有三平面**都完全无覆盖**的像素才留 NaN（旋转足迹的角）。
+///
+/// 返回补好的三平面 + 覆盖掩膜（1.0 = 该像素该通道有值），掩膜可直接喂给
+/// `merge_rgb`，从而复用它的通道平衡、高光保护与 NaN 收尾。
+pub fn prepare_cfadz_planes(
+    planes: &[Img; 3],
+    covs: [&[f32]; 3],
+    rounds: usize,
+) -> ([Img; 3], [Vec<f32>; 3]) {
+    let (w, h) = (planes[0].w, planes[0].h);
+    let n = w * h;
+    let mut out: [Img; 3] = [planes[0].clone(), planes[1].clone(), planes[2].clone()];
+    let mut mask: [Vec<f32>; 3] = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+    for ch in 0..3 {
+        let cov = covs[ch];
+        for p in 0..n {
+            let has = cov.len() == n && cov[p].is_finite() && cov[p] > 1e-9 && out[ch].d[p].is_finite();
+            if has {
+                mask[ch][p] = 1.0;
+            } else {
+                out[ch].d[p] = f32::NAN;
+            }
+        }
+        // 邻域扩散：每轮把「至少有一个已知 8 邻居」的空像素填成邻居均值。
+        for _ in 0..rounds {
+            let mut add: Vec<(usize, f32)> = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let p = y * w + x;
+                    if mask[ch][p] > 0.0 {
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    let mut cnt = 0usize;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let yy = y as i32 + dy;
+                            let xx = x as i32 + dx;
+                            if yy < 0 || xx < 0 || yy >= h as i32 || xx >= w as i32 {
+                                continue;
+                            }
+                            let q = yy as usize * w + xx as usize;
+                            if mask[ch][q] > 0.0 && out[ch].d[q].is_finite() {
+                                acc += out[ch].d[q] as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        add.push((p, (acc / cnt as f64) as f32));
+                    }
+                }
+            }
+            if add.is_empty() {
+                break;
+            }
+            for (p, v) in add {
+                out[ch].d[p] = v;
+                mask[ch][p] = 1.0;
+            }
+        }
+    }
+    // 中性填充：仍有空通道但别的通道有值 → 用有值通道的均值补（保持灰），
+    // 只有三通道全无覆盖才留 NaN。
+    for p in 0..n {
+        let mut acc = 0.0f64;
+        let mut cnt = 0usize;
+        for ch in 0..3 {
+            if mask[ch][p] > 0.0 && out[ch].d[p].is_finite() {
+                acc += out[ch].d[p] as f64;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            for ch in 0..3 {
+                out[ch].d[p] = f32::NAN;
+                mask[ch][p] = 0.0;
+            }
+            continue;
+        }
+        let mean = (acc / cnt as f64) as f32;
+        for ch in 0..3 {
+            if mask[ch][p] <= 0.0 || !out[ch].d[p].is_finite() {
+                out[ch].d[p] = mean;
+                mask[ch][p] = 1.0;
+            }
+        }
+    }
+    (out, mask)
+}
+
 /// Fill tiny all-NaN holes (drizzle sampling gaps inside the valid footprint)
 /// from the mean of their finite 8-neighbours.  Components larger than
 /// `max_area` are left untouched: those are genuine no-data corners from the
@@ -675,6 +776,56 @@ mod tests {
         let r = plane(&m, "RGGB", 'R', 0, 0).unwrap();
         assert_eq!(r.at(0, 0), m.at(0, 0));
         assert_eq!(r.at(2, 2), m.at(2, 2));
+    }
+
+    #[test]
+    fn cfadz_complementary_planes_merge_without_nan() {
+        // 2x 输出栅格上 R 只落在 (even,even)，B 只落在 (odd,odd)，G 全覆盖 ——
+        // 逐像素「三方齐备」判据会把 3/4 的像素打成 NaN。补洞 + 中性填充后，
+        // 只有三平面都无覆盖的像素才允许 NaN。
+        let (w, h) = (16usize, 16usize);
+        let mut r = img(w, h, |_, _| f32::NAN);
+        let mut g = img(w, h, |_, _| 20.0);
+        let mut b = img(w, h, |_, _| f32::NAN);
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                r.d[y * w + x] = 10.0;
+            }
+        }
+        for y in (1..h).step_by(2) {
+            for x in (1..w).step_by(2) {
+                b.d[y * w + x] = 30.0;
+            }
+        }
+        // 一个三通道都无覆盖的 8x8 角落（旋转足迹角），只补 2 层
+        for y in 0..8 {
+            for x in 0..8 {
+                r.d[y * w + x] = f32::NAN;
+                g.d[y * w + x] = f32::NAN;
+                b.d[y * w + x] = f32::NAN;
+            }
+        }
+        let cov_r: Vec<f32> = r.d.iter().map(|v| if v.is_finite() { 1.0 } else { 0.0 }).collect();
+        let cov_g: Vec<f32> = g.d.iter().map(|v| if v.is_finite() { 1.0 } else { 0.0 }).collect();
+        let cov_b: Vec<f32> = b.d.iter().map(|v| if v.is_finite() { 1.0 } else { 0.0 }).collect();
+        let planes = [r, g, b];
+        let covs = [cov_r.as_slice(), cov_g.as_slice(), cov_b.as_slice()];
+        let (prep, mask) = prepare_cfadz_planes(&planes, covs, 2);
+        let nan_before = prep.iter().flat_map(|p| p.d.iter()).filter(|v| !v.is_finite()).count();
+        assert!(nan_before > 0, "三通道全无覆盖的角落必须留 NaN");
+        assert_eq!(nan_before % 3, 0, "三平面留 NaN 的像素应完全一致");
+        let p_corner = 2 * w + 2; // 角落内部，2 层扩散补不到
+        assert!(prep[0].d[p_corner].is_nan() && prep[2].d[p_corner].is_nan());
+        assert_eq!(mask[0][p_corner], 0.0);
+        let p_open = 9 * w + 9; // 远离角落：R 的互补空洞必须被补上
+        assert!(prep[0].d[p_open].is_finite() && prep[0].d[p_open] > 0.0, "R 空洞应被邻居补上");
+        assert!(prep[2].d[p_open].is_finite(), "B 的互补空洞应被补上");
+        // R 平面在偶数格是真值 10，补出来的邻格也应接近 10（不跨色串扰）
+        assert!((prep[0].d[10 * w + 11] - 10.0).abs() < 1e-3, "got {}", prep[0].d[10 * w + 11]);
+        let ms = [mask[0].as_slice(), mask[1].as_slice(), mask[2].as_slice()];
+        let (rgb, _st) = merge_rgb(&prep, Some(ms), "none", &mut |_| {}).unwrap();
+        let nan_px = (0..w * h).filter(|&p| rgb.iter().any(|c| !c.d[p].is_finite())).count();
+        assert_eq!(nan_px, nan_before / 3, "RGB 只应在三平面全无覆盖处 NaN");
     }
 
     #[test]

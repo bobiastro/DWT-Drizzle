@@ -1684,12 +1684,25 @@ fn run_cfadz(
             .map_err(|e| format!("write weights: {e}"))?;
     }
 
-    // ---- RGB 合成（Python `pws._merge_cfa_rgb`）---------------------------
+    // ---- RGB 合成 -------------------------------------------------------
+    // cfadz 的三平面覆盖互补（同一像素通常只有 R 或只有 B），逐像素「三方齐备」
+    // 判据会把整幅打成 NaN。先把每个平面的空洞按邻域补上、缺色像素中性填充，
+    // 再交给 merge_rgb 复用其通道平衡 / 高光保护 / NaN 收尾。
     let covs: Vec<Vec<f32>> = out.covs.iter().map(|c| c.d.clone()).collect();
     let cov_slices = [covs[0].as_slice(), covs[1].as_slice(), covs[2].as_slice()];
     let mut log = |m: &str| println!("{m}");
     let arr: [Img; 3] = [out.planes[0].clone(), out.planes[1].clone(), out.planes[2].clone()];
-    let (mut rgb, stats) = cfa::merge_rgb(&arr, Some(cov_slices), &a.rgb_balance, &mut log)?;
+    let (prep, mask) = cfa::prepare_cfadz_planes(&arr, cov_slices, 8);
+    let mask_slices = [mask[0].as_slice(), mask[1].as_slice(), mask[2].as_slice()];
+    let holes = (0..pw * phh)
+        .filter(|&p| mask.iter().all(|m| m[p] <= 0.0))
+        .count();
+    println!(
+        "[CFA-DZ] 三平面互补合成：补洞后仅 {:} 个像素三通道全无覆盖（{:.4}%）",
+        holes,
+        100.0 * holes as f64 / (pw * phh) as f64
+    );
+    let (mut rgb, stats) = cfa::merge_rgb(&prep, Some(mask_slices), &a.rgb_balance, &mut log)?;
     let filled = cfa::fill_small_nan(&mut rgb, 64);
     if filled > 0 {
         println!("[CFA-DZ] 补洞：{filled} 个孤立无样本像素用邻域均值填充");
