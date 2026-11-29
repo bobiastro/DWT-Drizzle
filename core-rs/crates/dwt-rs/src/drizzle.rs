@@ -45,6 +45,19 @@ impl Plan {
         margin: f32,
         canvas: Option<(usize, usize)>,
     ) -> Self {
+        // A stack whose frames are only rotated within the field of view must
+        // not grow a canvas from the *union* of the rotated footprints: over the
+        // 393-frame O run that union is 6787x5265 = 124 % of the frame, and the
+        // extra ring is empty.  Python's `--frame` mode emits the reference
+        // frame's own raster instead (5516x4408 = 2x the 2758x2204 frames at
+        // `--drizzle-scale 2`), which is also what every downstream comparison
+        // assumes.  Every sim is expressed relative to the probe frame, i.e. the
+        // probe is the identity, so that raster *is* `w x h` at `scale`.
+        if canvas.is_none() {
+            let ow = ((w as f32 * scale).ceil() as i64).max(1) as usize;
+            let oh = ((h as f32 * scale).ceil() as i64).max(1) as usize;
+            return Self { s: scale, ox: 0.0, oy: 0.0, w: ow, h: oh };
+        }
         let (mut xmin, mut xmax) = (f32::INFINITY, f32::NEG_INFINITY);
         let (mut ymin, mut ymax) = (f32::INFINITY, f32::NEG_INFINITY);
         for s in sims {
@@ -56,14 +69,14 @@ impl Plan {
                 (0.5, h as f32 - 0.5),
                 (w as f32 - 0.5, h as f32 - 0.5),
             ] {
-                // NOTE: this is Python's `plan_output_rot` convention
-                // (`p = k * cs @ [[ct, -st], [st, ct]]` evaluated as a matrix
-                // product, i.e. x = ct*cx + st*cy).  The scatter kernel uses the
-                // transposed form, which is what actually renders the frames; the
-                // bounding box only determines the canvas size and origin, and we
-                // reproduce Python's numbers bit for bit here so `ox`/`oy` agree.
-                let px = s.k * (ct * cx + st * cy) + s.ux;
-                let py = s.k * (-st * cx + ct * cy) + s.uy;
+                // Same convention as the scatter kernel (and as `Sim::apply`):
+                // `p = k*R(theta)*c + u`.  Python's `plan_output_rot` evaluates
+                // `cs @ R` (the transpose, because its `dx/dy` point the other
+                // way, see core/drizzle.py:1122), so copying it verbatim here
+                // made the bbox disagree with what actually renders and shifted
+                // every frame by ~2*sin(theta)*h/2 ~ 288 px of canvas origin.
+                let px = s.k * (ct * cx - st * cy) + s.ux;
+                let py = s.k * (st * cx + ct * cy) + s.uy;
                 if !px.is_finite() || !py.is_finite() {
                     continue;
                 }
@@ -174,7 +187,15 @@ impl Plan {
         if !pitch.is_finite() || pitch < 1.999 {
             return 1;
         }
-        let g = pitch.round();
+        // Python drizzles *at the requested scale*: each input pixel is scattered
+        // into `scale x scale` cells, so the intra-pixel position survives into the
+        // product (core/drizzle.py: the scatter kernel's `s`).  Accumulating on the
+        // 1x frame grid and resampling afterwards throws that away before the
+        // resample can use it: measured on HFG1-3 O at `--drizzle-scale 2` the 1x
+        // product is 5.0% wider than the Python master (7.09 px vs 6.76 px median
+        // Gaussian FWHM).  Keep at least 2x sampling; above that, halve the cells
+        // so a `--drizzle-scale 8` run does not need 64 accumulators per pixel.
+        let g = (pitch / 2.0).round();
         if g.is_finite() && g >= 2.0 {
             (g as usize).min(64)
         } else {

@@ -371,7 +371,7 @@ pub fn estimate(refc: &[(f32, f32, f32)], movc: &[(f32, f32, f32)], max_shift: f
     // Another night can change the pixel scale (a re-focused or re-binned run,
     // a drizzle master on a finer grid) and the field rotation, so the fallback
     // sweeps the scale family and keeps every hypothesis worth refining.
-    let scales: Vec<f32> = (0..7).map(|i| 0.98 + 0.01 * i as f32).collect();
+    let scales: Vec<f32> = (0..9).map(|i| 0.97 + 0.01 * i as f32).collect();
     let wide = grid_search(refc, movc, &scales, 2.0, 12.0, max_shift);
     let mut best = same;
     if let Some(b) = wide {
@@ -405,11 +405,11 @@ pub fn estimate(refc: &[(f32, f32, f32)], movc: &[(f32, f32, f32)], max_shift: f
 
 /// Triangle (asterism) registration — port of Python `core/trireg.py`.
 ///
-/// `0.98..1.02` is Python's own default scale gate for frame-to-frame
-/// solutions (`trireg.solve(s_lo=0.98, s_hi=1.02)`): a same-optics pair never
-/// changes pixel scale by more than 2 %.  `tol=0.03`, `inlier_px=2.5`,
-/// `max_pts=48` are Python's defaults too, and so is the acceptance
-/// (`n_in >= 15 && rms <= 2.0 px` as used by `core/drizzle.py`).
+/// Python's frame-to-frame gate is `trireg.solve(s_lo=0.98, s_hi=1.02)`.  Real
+/// cross-night data measured `k` up to 1.0199 (393-frame O run), i.e. right on
+/// that edge, so the gate here is 0.97..1.03 and the acceptance
+/// (`n_in >= 15 && rms <= 2.0 px`, as in `core/drizzle.py`) is unchanged.
+/// `tol=0.03`, `inlier_px=2.5`, `max_pts=48` are Python's defaults.
 pub fn estimate_tri(refc: &[(f32, f32, f32)], movc: &[(f32, f32, f32)]) -> Option<Sim> {
     if refc.len() < 8 || movc.len() < 8 {
         return None;
@@ -422,7 +422,7 @@ pub fn estimate_tri(refc: &[(f32, f32, f32)], movc: &[(f32, f32, f32)]) -> Optio
     // on real cross-night data.  The acceptance is identical for both.
     let mut best: Option<crate::tri::TriSolution> = None;
     for kk in [2usize, 8] {
-        if let Some(sol) = crate::tri::solve(&src, &dst, None, 48, 0.03, 2.5, 0.98, 1.02, 0.5, 1500, kk)
+        if let Some(sol) = crate::tri::solve(&src, &dst, None, 48, 0.03, 2.5, 0.97, 1.03, 0.5, 1500, kk)
         {
             if sol.n_in < 15 || sol.rms > 2.0 {
                 continue;
@@ -444,9 +444,382 @@ pub fn estimate_tri(refc: &[(f32, f32, f32)], movc: &[(f32, f32, f32)]) -> Optio
     })
 }
 
+// ---------------------------------------------------------------------------
+// Hypothesis adjudication: real meridian flip vs. a solver artefact
+// ---------------------------------------------------------------------------
+
+impl Sim {
+    /// Apply the transform to a pixel coordinate: `q = k*R(theta)*p + u`.
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        let th = self.theta.to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        (self.k * (ct * x - st * y) + self.ux, self.k * (st * x + ct * y) + self.uy)
+    }
+}
+
+/// How many *held-out* reference stars (excluded from the fit) land within
+/// `tol` px of a moving-catalog star under `sim`, and the RMS of those matches.
+///
+/// This is the only number that can tell a genuine 176 deg meridian flip from a
+/// coincidental asterism match: an inlier count is a property of the fit and
+/// therefore always looks good, a held-out residual is not.
+pub fn holdout_score(
+    hold: &[(f32, f32, f32)],
+    movc: &[(f32, f32, f32)],
+    sim: &Sim,
+    tol: f32,
+) -> (usize, f32) {
+    let inv = sim.inverse();
+    let mut n = 0usize;
+    let mut s2 = 0.0f32;
+    for r in hold {
+        let (px, py) = inv.apply(r.0, r.1);
+        let mut best = f32::INFINITY;
+        for m in movc {
+            let d = (m.0 - px) * (m.0 - px) + (m.1 - py) * (m.1 - py);
+            if d < best {
+                best = d;
+            }
+        }
+        let d = best.sqrt();
+        if d <= tol {
+            n += 1;
+            s2 += d * d;
+        }
+    }
+    let rms = if n > 0 { (s2 / n as f32).sqrt() } else { f32::INFINITY };
+    (n, rms)
+}
+
+/// Split a reference catalog into a fit set and a held-out set (`i % 3 == 1`).
+fn split_hold(n: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut fit = Vec::with_capacity(n);
+    let mut hold = Vec::with_capacity(n / 3 + 1);
+    for i in 0..n {
+        if i % 3 == 1 {
+            hold.push(i);
+        } else {
+            fit.push(i);
+        }
+    }
+    (fit, hold)
+}
+
+/// The *small-rotation* hypothesis family: the translation vote over
+/// `theta +- 12 deg` plus the pixel-scale family, with no triangle fallback.
+///
+/// [`estimate`] cannot serve here: its triangle matcher searches every rotation,
+/// so on a flipped frame it returns the 176 deg solution for *both* hypotheses
+/// and there is nothing left to adjudicate.
+pub fn estimate_small(
+    refc: &[(f32, f32, f32)],
+    movc: &[(f32, f32, f32)],
+    max_shift: f32,
+) -> Option<Sim> {
+    if refc.len() < 8 || movc.len() < 8 {
+        return None;
+    }
+    let mut best = grid_search(refc, movc, &[1.0], 1.0, 12.0, max_shift);
+    // Cross-night runs change the pixel scale by up to a couple of percent
+    // (measured: k = 0.9998 .. 1.0199 over 393 real frames), so the family is
+    // 0.97..1.05 rather than Python's 0.98..1.02 frame-to-frame gate.
+    let scales: Vec<f32> = (0..9).map(|i| 0.97 + 0.01 * i as f32).collect();
+    if let Some(b) = grid_search(refc, movc, &scales, 2.0, 12.0, max_shift) {
+        let better = match best {
+            None => true,
+            Some(a) => b.n > a.n || (b.n == a.n && b.rms < a.rms),
+        };
+        if better {
+            best = Some(b);
+        }
+    }
+    best
+}
+
+/// One adjudicated hypothesis for a frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Hypothesis {
+    pub label: &'static str,
+    pub sim: Sim,
+    /// Held-out matches / RMS (`0`, `inf` when the hypothesis explains nothing).
+    pub n_hold: usize,
+    pub rms_hold: f32,
+}
+
+/// Outcome of the two-hypothesis adjudication for one frame.
+#[derive(Clone, Debug)]
+pub struct Decision {
+    /// `None` when no hypothesis reached the bar — the frame must be dropped.
+    pub sim: Option<Sim>,
+    pub hyps: Vec<Hypothesis>,
+    pub chosen: Option<usize>,
+    /// Why the frame was dropped (empty when it was accepted).
+    pub reason: String,
+}
+
+fn wrap180(d: f32) -> f32 {
+    let mut a = d % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    }
+    if a < -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
+impl Decision {
+    /// `true` when the accepted solution disagrees with the prior by >90 deg.
+    pub fn is_flip(&self, prior_theta: f32) -> bool {
+        match &self.sim {
+            Some(s) => wrap180(s.theta - prior_theta).abs() > 90.0,
+            None => false,
+        }
+    }
+}
+
+/// Decide between the `theta` and `theta + 180 deg` families for one frame.
+///
+/// Both hypotheses are always solved; the winner is the one with the better
+/// **held-out** residual, and a >90 deg disagreement with `prior_theta` (the
+/// previous accepted frame, or the reference frame) is only accepted when the
+/// flip explains at least 20 held-out stars at <=0.9 px RMS *and* is at least
+/// 25 % better than anything the same-side family can offer.  A frame that
+/// clears neither bar comes back with `sim: None` and a `reason`, so the caller
+/// drops it instead of forcing a 176 deg solution into the canvas.
+pub fn estimate_decided(
+    refc: &[(f32, f32, f32)],
+    movc: &[(f32, f32, f32)],
+    max_shift: f32,
+    frame_wh: (f32, f32),
+    prior_theta: Option<f32>,
+) -> Decision {
+    let prior = prior_theta.unwrap_or(0.0);
+    let empty = |reason: &str| Decision {
+        sim: None,
+        hyps: Vec::new(),
+        chosen: None,
+        reason: reason.to_string(),
+    };
+    if refc.len() < 8 || movc.len() < 8 {
+        return empty("星点不足（参考/目标 < 8）");
+    }
+    let (fit, hold) = split_hold(refc.len());
+    // Degenerate catalogs (a handful of stars) cannot afford a holdout at all.
+    let (fitc, holdc): (Vec<(f32, f32, f32)>, Vec<(f32, f32, f32)>) = if fit.len() < 12
+        || hold.len() < 8
+    {
+        (refc.to_vec(), refc.to_vec())
+    } else {
+        (fit.iter().map(|&i| refc[i]).collect(), hold.iter().map(|&i| refc[i]).collect())
+    };
+
+    let mut hyps: Vec<Hypothesis> = Vec::new();
+    let push = |label: &'static str, sim: Sim, hyps: &mut Vec<Hypothesis>| {
+        let (n_hold, rms_hold) = holdout_score(&holdc, movc, &sim, 1.2);
+        hyps.push(Hypothesis { label, sim, n_hold, rms_hold });
+    };
+    if let Some(s) = estimate_small(&fitc, movc, max_shift) {
+        push("theta", s, &mut hyps);
+    }
+    // theta+180: rotate the moving catalog about the frame centre, solve there,
+    // then compose back.  `flip` maps p -> (W,H) - p, i.e. R(180) + centre.
+    let flip = Sim {
+        ux: frame_wh.0,
+        uy: frame_wh.1,
+        theta: 180.0,
+        k: 1.0,
+        rms: 0.0,
+        n: 0,
+    };
+    let movf: Vec<(f32, f32, f32)> =
+        movc.iter().map(|c| (flip.ux - c.0, flip.uy - c.1, c.2)).collect();
+    if let Some(s) = estimate_small(&fitc, &movf, max_shift) {
+        push("theta+180", s.compose(&flip), &mut hyps);
+    }
+    // The triangle matcher covers arbitrary rotations (a real flip lands on
+    // 174..179 deg, not exactly 180) and is kept as its own candidate.
+    if let Some(t) = estimate_tri(&fitc, movc) {
+        push("三角", t, &mut hyps);
+    }
+    if hyps.is_empty() {
+        return empty("两个假设都无解");
+    }
+
+    // Minimum bar for a candidate to be considered at all.
+    let usable: Vec<usize> = (0..hyps.len())
+        .filter(|&i| hyps[i].n_hold >= 6 && hyps[i].rms_hold <= 1.5)
+        .collect();
+    if usable.is_empty() {
+        let best = hyps
+            .iter()
+            .max_by(|a, b| a.n_hold.cmp(&b.n_hold))
+            .expect("hyps non-empty");
+        return empty(&format!(
+            "所有假设留出残差不合格（最好 {} 留出 {}/{}px）",
+            best.label, best.n_hold, fmt2(best.rms_hold)
+        ));
+    }
+    // Winner by held-out residual, then by held-out support.
+    let mut pick = usable[0];
+    for &i in &usable[1..] {
+        let (a, b) = (&hyps[i], &hyps[pick]);
+        if a.rms_hold < b.rms_hold - 1e-4
+            || ((a.rms_hold - b.rms_hold).abs() <= 1e-4 && a.n_hold > b.n_hold)
+        {
+            pick = i;
+        }
+    }
+    // Consistency gate against the previous accepted frame / reference frame.
+    if wrap180(hyps[pick].sim.theta - prior).abs() > 90.0 {
+        let same_side = usable
+            .iter()
+            .copied()
+            .filter(|&i| wrap180(hyps[i].sim.theta - prior).abs() <= 90.0)
+            .min_by(|&a, &b| hyps[a].rms_hold.total_cmp(&hyps[b].rms_hold));
+        let strong = hyps[pick].n_hold >= 20 && hyps[pick].rms_hold <= 0.9;
+        let better = match same_side {
+            Some(j) => hyps[pick].rms_hold <= 0.75 * hyps[j].rms_hold,
+            None => true,
+        };
+        if !strong || !better {
+            let rival = same_side
+                .map(|j| format!("，同侧最好 {} 留出 {}/{}px", hyps[j].label, hyps[j].n_hold, fmt2(hyps[j].rms_hold)))
+                .unwrap_or_else(|| "，同侧无可用假设".to_string());
+            let reason = format!(
+                "与前一帧旋转差 {:+.1}deg 缺强证据（{} 留出 {}/{}px{rival}）",
+                wrap180(hyps[pick].sim.theta - prior),
+                hyps[pick].label,
+                hyps[pick].n_hold,
+                fmt2(hyps[pick].rms_hold)
+            );
+            return Decision { sim: None, hyps, chosen: None, reason };
+        }
+    }
+
+    // Polish the winner on the full catalog, jointly over the scale family so
+    // `k` is chosen together with `theta` instead of inherited from the grid.
+    let base = hyps[pick].sim;
+    let mut best = base;
+    let mut best_score = (0usize, f32::INFINITY);
+    for i in 0..9 {
+        let k0 = 0.97 + 0.01 * i as f32;
+        let seed = Sim { k: k0, rms: 0.0, n: 0, ..base };
+        let Some(cand) = refine_sim_wide(refc, movc, seed) else { continue };
+        if !cand.k.is_finite() || cand.k < 0.97 || cand.k > 1.05 {
+            continue;
+        }
+        let (n_h, rms_h) = holdout_score(&holdc, movc, &cand, 1.2);
+        let better = rms_h < best_score.1 - 1e-4
+            || ((rms_h - best_score.1).abs() <= 1e-4 && n_h > best_score.0);
+        if better {
+            best = cand;
+            best_score = (n_h, rms_h);
+        }
+    }
+    if !best.k.is_finite() {
+        return empty("精修后尺度非有限值");
+    }
+    if !(0.97..=1.05).contains(&best.k) {
+        return empty(&format!("尺度 {:.4} 超出先验 0.97..1.05", best.k));
+    }
+    if best.n < 30 || best.rms > 1.2 {
+        return empty(&format!("精修失败（匹配 {} rms {:.2}px）", best.n, best.rms));
+    }
+    Decision { sim: Some(best), hyps, chosen: Some(pick), reason: String::new() }
+}
+
+fn fmt2(v: f32) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else {
+        "inf".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field(n: usize, w: f32, h: f32, seed0: u32) -> Vec<(f32, f32, f32)> {
+        let mut seed = seed0;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 16777216.0
+        };
+        (0..n).map(|_| (60.0 + rnd() * (w - 120.0), 60.0 + rnd() * (h - 120.0), 1.0)).collect()
+    }
+
+    /// A real meridian flip: the reference is the moving field rotated by
+    /// 180 deg about the frame centre.  The `theta+180` hypothesis must win on
+    /// the held-out stars even though the prior says "same side".
+    #[test]
+    fn accepts_real_180_flip_on_holdout() {
+        let (w, h) = (2758.0f32, 2204.0f32);
+        let mov = field(90, w, h, 987654321);
+        let rf: Vec<(f32, f32, f32)> = mov.iter().map(|c| (w - c.0, h - c.1, c.2)).collect();
+        let d = estimate_decided(&rf, &mov, 80.0, (w, h), Some(0.0));
+        let s = d.sim.expect("flip should be accepted");
+        assert!((s.theta.abs() - 180.0).abs() < 1.0, "theta {}", s.theta);
+        assert!(d.is_flip(0.0));
+        let h0 = d.hyps.iter().find(|x| x.label == "theta+180").expect("flip hypothesis");
+        assert!(h0.n_hold >= 20, "held-out support {}", h0.n_hold);
+        assert!(h0.rms_hold <= 0.9, "held-out rms {}", h0.rms_hold);
+    }
+
+    /// A field that only overlaps partially plus a same-side transform: the
+    /// 0 deg family wins, so the frame must not be reported as flipped.
+    #[test]
+    fn normal_frame_is_not_reported_as_flip() {
+        let (w, h) = (2758.0f32, 2204.0f32);
+        let mov = field(90, w, h, 24680);
+        let (k, th) = (1.0f32, 0.2f32.to_radians());
+        let (ux, uy) = (12.5f32, -8.25f32);
+        let rf: Vec<(f32, f32, f32)> = mov
+            .iter()
+            .map(|c| {
+                (k * (th.cos() * c.0 - th.sin() * c.1) + ux, k * (th.sin() * c.0 + th.cos() * c.1) + uy, 1.0)
+            })
+            .collect();
+        let d = estimate_decided(&rf, &mov, 64.0, (w, h), Some(0.0));
+        let s = d.sim.expect("same-side solution");
+        assert!(s.theta.abs() < 2.0, "theta {}", s.theta);
+        assert!(!d.is_flip(0.0));
+        assert!((s.ux - ux).abs() < 0.2 && (s.uy - uy).abs() < 0.2, "u {} {}", s.ux, s.uy);
+    }
+
+    /// The measured k range on real data is 0.9998..1.0199, i.e. the old
+    /// 0.98..1.02 gate was saturated: the joint theta/k refine must still
+    /// recover a 1.9 % scale change.
+    #[test]
+    fn recovers_scale_at_prior_edge() {
+        let (w, h) = (2758.0f32, 2204.0f32);
+        let mov = field(90, w, h, 13579);
+        let (k, th) = (1.019f32, 2.0f32.to_radians());
+        let (ux, uy) = (30.0f32, -20.0f32);
+        let rf: Vec<(f32, f32, f32)> = mov
+            .iter()
+            .map(|c| {
+                (k * (th.cos() * c.0 - th.sin() * c.1) + ux, k * (th.sin() * c.0 + th.cos() * c.1) + uy, 1.0)
+            })
+            .collect();
+        let d = estimate_decided(&rf, &mov, 64.0, (w, h), Some(0.0));
+        let s = d.sim.expect("solution at the prior edge");
+        assert!((s.k - k).abs() < 2e-3, "k {} vs {}", s.k, k);
+        assert!((s.theta - 2.0).abs() < 0.1, "theta {}", s.theta);
+    }
+
+    /// Two unrelated catalogs must be dropped with a reason, not forced into
+    /// some 176 deg solution.
+    #[test]
+    fn unrelated_fields_are_dropped_with_reason() {
+        let (w, h) = (2758.0f32, 2204.0f32);
+        let a = field(90, w, h, 111);
+        let b = field(90, w, h, 222);
+        let d = estimate_decided(&a, &b, 64.0, (w, h), Some(0.0));
+        assert!(d.sim.is_none(), "unrelated fields must not solve");
+        assert!(!d.reason.is_empty());
+    }
 
     #[test]
     fn recovers_known_similarity() {

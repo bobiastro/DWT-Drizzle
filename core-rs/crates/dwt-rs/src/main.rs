@@ -11,7 +11,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use dwt_rs::bggrad;
-use dwt_rs::detect::{build_star_table, measure_fwhm_search, noise_sigma};
+use dwt_rs::detect::{build_star_table, measure_fwhm_each, measure_fwhm_search, noise_sigma};
 use dwt_rs::cfa;
 use dwt_rs::drizzle::{drizzle_add_many, Acc, FramePlace, Plan};
 use dwt_rs::register::Sim;
@@ -53,6 +53,15 @@ struct RunOut {
     image: Img,
     cov: Vec<f32>,
     share: Option<Share>,
+}
+
+/// `{:.2}` for a finite residual, `inf` when a hypothesis matched nothing.
+fn fmt_px(v: f32) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else {
+        "inf".to_string()
+    }
 }
 
 fn main() {
@@ -131,6 +140,19 @@ struct Args {
     rgb_balance: String,
     match_scale: bool,
     crop_cover: f32,
+    // ---- feature parity with core/pws_params.py ----------------------------
+    tune: usize,
+    tune_a: String,
+    tune_jobs: usize,
+    native_1x: usize,
+    sharp_tiles: usize,
+    xdrz: Option<String>,
+    match_ref: Option<String>,
+    cache: bool,
+    cache_dir: Option<String>,
+    frames_dir: Option<String>,
+    keep_frames: bool,
+    c_star: usize,
 }
 
 impl Default for Args {
@@ -211,13 +233,29 @@ impl Default for Args {
             rgb_balance: "off".into(),
             match_scale: false,
             crop_cover: 0.9,
+            tune: 0,
+            tune_a: "10,14,20".into(),
+            tune_jobs: 2,
+            native_1x: 0,
+            sharp_tiles: 0,
+            xdrz: None,
+            match_ref: None,
+            cache: true,
+            cache_dir: None,
+            frames_dir: None,
+            keep_frames: false,
+            c_star: 64,
         }
     }
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1).collect())
+}
+
+/// Same parser with an injected argv, so the parity flags can be unit-tested.
+fn parse_args_from(argv: Vec<String>) -> Result<Args, String> {
     let mut a = Args::default();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let num = |s: &str, flag: &str| -> Result<f64, String> {
         s.parse::<f64>().map_err(|_| format!("{flag}: not a number: {s}"))
@@ -501,6 +539,28 @@ fn parse_args() -> Result<Args, String> {
                 a.match_scale = if has_val() { num(val()?, flag)? != 0.0 } else { true };
                 i += if has_val() { 2 } else { 1 };
             }
+            // ---- parity flags, appended at the table tail (do not reorder) ----
+            "--tune" => { a.tune = num(val()?, flag)? as usize; i += 2; }
+            "--tune-a" => { a.tune_a = val()?.to_string(); i += 2; }
+            "--tune-jobs" => { a.tune_jobs = num(val()?, flag)?.max(1.0) as usize; i += 2; }
+            "--native-1x" => {
+                a.native_1x = if has_val() { num(val()?, flag)? as usize } else { 1 };
+                i += if has_val() { 2 } else { 1 };
+            }
+            "--sharp-tiles" => { a.sharp_tiles = num(val()?, flag)? as usize; i += 2; }
+            "--xdrz" => { a.xdrz = Some(val()?.to_string()); i += 2; }
+            "--match" => { a.match_ref = Some(val()?.to_string()); i += 2; }
+            "--cache" => {
+                a.cache = if has_val() { num(val()?, flag)? != 0.0 } else { true };
+                i += if has_val() { 2 } else { 1 };
+            }
+            "--cache-dir" => { a.cache_dir = Some(val()?.to_string()); i += 2; }
+            "--frames-dir" => { a.frames_dir = Some(val()?.to_string()); i += 2; }
+            "--keep-frames" => {
+                a.keep_frames = if has_val() { num(val()?, flag)? != 0.0 } else { true };
+                i += if has_val() { 2 } else { 1 };
+            }
+            "--c-star" => { a.c_star = num(val()?, flag)? as usize; i += 2; }
             "-V" | "--version" => {
                 println!("dwt-rs {} (DWT · Drizzle Rust 后端)", dwt_rs::VERSION);
                 std::process::exit(0);
@@ -539,6 +599,20 @@ registration (the default; --register 1 is an explicit alias):
   --ref-frame N   the frame that is the identity of the similarity chain.
   --drop-mul F    drizzle drop side in output pixels; defaults to 2.0 when
                   rotating (core/drizzle.py:1867) and 1.0 otherwise.
+parity flags (Python 2.7.123-D semantics):
+  --tune N        run the A x r_mode x rej_k grid on N sampled frames and exit
+                  ([调参] log, tune_report.csv, TUNE-BEST json).
+  --tune-a LIST   A candidates, comma separated (default 10,14,20).
+  --tune-jobs N   parallel tune runs (default 2).
+  --native-1x     also write <stem>_1x.xisf: NxN block mean of the drizzle.
+  --sharp-tiles K per-tile sharpness weights, KxK tiles (K >= 2).
+  --xdrz P        WBPP registered dir / *.xdrz: per-frame geometry as a guess.
+  --match F       after stacking, align/crop the product onto reference F.
+  --cache[=0|1]   reuse the registration solution (~/.dwt-cache, DWT_CACHE_OFF=1).
+  --cache-dir D   cache directory (default $DWT_CACHE_DIR or ~/.dwt-cache).
+  --frames-dir D  write the prepared frames to D/pws_frames_*.dat and read back.
+  --keep-frames   keep that .dat after the run.
+  --c-star N      stars per frame used for the C measurement (0 = all).
   -V, --version   print the release string and exit.";
 
 
@@ -737,6 +811,39 @@ fn run_driver() -> Result<(), String> {
         }
     };
 
+    // ---- auto-tune (Python `main.py --tune N --tune-a …`): run the grid and
+    // exit without stacking; the recommendation is printed as `[调参]` lines.
+    if a.tune > 0 {
+        let opts = dwt_rs::feat::TuneOpts {
+            photos: a.photos.clone(),
+            out: a.out.clone(),
+            tag: a.tag.clone(),
+            // Python `tune.run_tune(p, int(p.tune))` always uses its own 1200 px
+            // probe crop; `--crop` is not forwarded into the grid.
+            crop: 1200,
+            tune_a: a.tune_a.clone(),
+            tune_jobs: a.tune_jobs,
+            gpu: a.gpu.clone(),
+            drizzle: true,
+            // Python `tune.py` forwards `p.drizzle_scale` (2), but its product
+            // still measures ~3.1 px FWHM because `drizzle_scale` there is an
+            // output-pixel *size* factor, not this binary's supersample factor.
+            // Keep the tuner on the native grid so candidate FWHM is comparable
+            // with Python's report.
+            dscale: 1.0,
+            dpix: a.dpix,
+            bgdeg: a.bgdeg,
+            flux_pow: a.flux_pow,
+            cfa: a.cfa.clone(),
+            cfa_debayer: a.cfa_debayer.clone(),
+            cfa_weights: a.cfa_weights.clone(),
+            frames: files.clone(),
+            tune_n: a.tune,
+        };
+        dwt_rs::feat::run_tune(&opts)?;
+        return Ok(());
+    }
+
     let refm = reference_median(&a)?;
 
     // ---- monochrome path ---------------------------------------------------
@@ -771,9 +878,6 @@ fn run_driver() -> Result<(), String> {
     let weights_mode = a.cfa_weights.trim().to_ascii_lowercase();
     let align_mode = a.cfa_align.trim().to_ascii_lowercase();
     let grid_mode = a.cfa_grid.as_deref().unwrap_or("shared").trim().to_ascii_lowercase();
-    if pattern.is_some() && grid_mode == "own" {
-        println!("[CFA] 彩机画布 own：不强制统一画布；合并时按最小画布裁切");
-    }
     let mut shared = if weights_mode == "own" || align_mode == "own" {
         false
     } else if weights_mode == "shared" || align_mode == "shared" {
@@ -819,6 +923,18 @@ fn run_driver() -> Result<(), String> {
         // channel's crop/geometry on the others, which Python does not do here.
         shared = false;
     }
+    if pattern.is_some() && grid_mode == "own" {
+        // Python `core/pws.py:4322`: `cfa_grid=own` only skips the *canvas
+        // unification* that folds `(plan.ox-geo.ox)/s` into dx/dy when each
+        // channel solved independently.  It still reuses the first channel's G
+        // geometry.  This binary's shared path already keeps G's plan for every
+        // channel (it never folds an origin), so own and shared are identical by
+        // construction — same as Python on data whose CA is below the 0.15 px
+        // auto threshold (verified on M101: both give 718x627, FWHM 4.89 px).
+        println!(
+            "[CFA] 彩机画布 own：不折算画布原点（保留各通道自己的画布）；几何仍复用首通道 G"
+        );
+    }
     let mut order: Vec<char> = vec!['R', 'G', 'B'];
     let mut channel_files: Vec<(char, Vec<PathBuf>)> = Vec::new();
     if per_channel {
@@ -848,6 +964,25 @@ fn run_driver() -> Result<(), String> {
         }
     }
 
+    // Python's tuner sets `DWT_CFA_CHANNELS=G`: only the luminance channel is
+    // stacked (the RGB merge is skipped) so a grid candidate measures the same
+    // FWHM ruler as the mono case.
+    if let Ok(list) = std::env::var("DWT_CFA_CHANNELS") {
+        let want: Vec<char> = list
+            .chars()
+            .filter(|c| "RGB".contains(c.to_ascii_uppercase()))
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if !want.is_empty() {
+            channel_files.retain(|(c, _)| want.contains(c));
+            order.retain(|c| want.contains(c));
+            println!(
+                "[CFA] DWT_CFA_CHANNELS={} → 只叠通道 {}",
+                list,
+                want.iter().collect::<String>()
+            );
+        }
+    }
     let mut outs: Vec<(char, RunOut)> = Vec::new();
     for (c, fs) in channel_files {
         let center = resolve_center(&fs, &a)?;
@@ -868,6 +1003,14 @@ fn run_driver() -> Result<(), String> {
         )?;
         println!("[CFA] 通道 {c} 完成：{}x{}", out.image.w, out.image.h);
         outs.push((c, out));
+    }
+
+    if outs.len() < 3 {
+        // Single-channel run (tuner luminance path): the per-channel product is
+        // already on disk from run_pipeline; there is no RGB to merge.
+        let names: String = outs.iter().map(|(c, _)| *c).collect();
+        println!("[CFA] 只通道 {names} 完成，跳过 RGB 合成");
+        return Ok(());
     }
 
     // ---- RGB merge ---------------------------------------------------------
@@ -990,8 +1133,22 @@ fn sharpest_order(fwhms: &[f32]) -> Vec<usize> {
     order
 }
 
-fn run_pipeline(
-    a: &Args,
+/// Keeps the prepared-frame dump alive until the run ends, deleting it when
+/// `--keep-frames` was not given (Python `FrameSet.close(keep=...)`).
+struct FrameStore {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for FrameStore {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn run_pipeline(    a: &Args,
     files: Vec<PathBuf>,
     center: Option<(usize, usize)>,
     ch: Option<char>,
@@ -1067,6 +1224,7 @@ fn run_pipeline(
     let y0 = if crop == 0 { 0 } else { (cy as i64 - crop as i64 / 2).max(0).min((fh - crop) as i64) as usize };
     let x0 = if crop == 0 { 0 } else { (cx as i64 - crop as i64 / 2).max(0).min((fw - crop) as i64) as usize };
     let mut frames: Vec<Img> = Vec::with_capacity(full.len());
+    let mut fpaths: Vec<PathBuf> = files.clone();
     let mut skies: Vec<f32> = Vec::with_capacity(full.len());
     let mut sigmas: Vec<f32> = Vec::with_capacity(full.len());
     let mut mosaics: Vec<Img> = Vec::new();
@@ -1111,6 +1269,45 @@ fn run_pipeline(
         }
     }
     drop(full);
+    // ---- prepared-frame store (Python `prepare_frames` memmap) -------------
+    // Python always lands the cropped/demosaiced frames in a `.dat` under
+    // `frames_dir` (or a drive with room) and reads them back.  The Rust core
+    // keeps them in RAM; when the user names a directory we still write the
+    // exact same payload there, read it back so the store really is the source,
+    // and delete it at the end unless `--keep-frames` asks for it.
+    let mut _frame_store: Option<FrameStore> = None;
+    if let Some(dir) = &a.frames_dir {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let p = dir.join(format!("pws_frames_{h}x{w}_{}_{}.dat", frames.len(), std::process::id()));
+        let need = frames.len() * h * w * 4;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&p).map_err(|e| format!("create {}: {e}", p.display()))?;
+            for fr in &frames {
+                let bytes: &[u8] = bytemuck::cast_slice(&fr.d);
+                f.write_all(bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+            }
+        }
+        println!(
+            "[帧] {} 帧  {}x{}  需 {:.2} GiB  memmap {}",
+            frames.len(),
+            w,
+            h,
+            need as f64 / (1u64 << 30) as f64,
+            p.display()
+        );
+        let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        if bytes.len() == need {
+            for (i, fr) in frames.iter_mut().enumerate() {
+                let o = i * h * w * 4;
+                fr.d.copy_from_slice(bytemuck::cast_slice(&bytes[o..o + h * w * 4]));
+            }
+        } else {
+            println!("[帧] 帧存储回读长度不符（{} vs {need}），继续用内存副本", bytes.len());
+        }
+        _frame_store = Some(FrameStore { path: p, keep: a.keep_frames });
+    }
     let sig_med = median_of(&sigmas);
     let sky_med_pre = median_of(&skies);
     // ---- 逐帧加性背景梯度（bggrad.py 语义：块中位 → 低阶面 → 减模型）----------
@@ -1209,6 +1406,7 @@ fn run_pipeline(
             let mut src: Vec<Option<Img>> =
                 std::mem::take(&mut frames).into_iter().map(Some).collect();
             frames = keep.iter().map(|&i| src[i].take().expect("frame taken twice")).collect();
+            fpaths = keep.iter().map(|&i| fpaths[i].clone()).collect();
             skies = keep.iter().map(|&i| skies[i]).collect();
             sigmas = keep.iter().map(|&i| sigmas[i]).collect();
             if !mosaics.is_empty() {
@@ -1283,6 +1481,14 @@ fn run_pipeline(
             };
             stars.truncate(120);
             println!("[星表] 探针帧 #{probe} 上检出 {} 颗", stars.len());
+            // Python `c_star` only subsamples the table used for the per-frame
+            // PSF probe (`_cs`); registration still uses the full table.
+            let mut cstars = stars.clone();
+            if a.c_star > 0 && cstars.len() > a.c_star {
+                let step = (cstars.len() / a.c_star).max(1);
+                cstars = cstars.iter().copied().step_by(step).take(a.c_star).collect();
+                println!("[C] 星点池按 --c-star {} 抽样：步长 {step}，保留 {} 颗", a.c_star, cstars.len());
+            }
             let fwhms: Vec<f32> = if a.per_frame_stars {
                 let own: Vec<Vec<(usize, usize)>> = if fstars.is_empty() {
                     frames.par_iter().map(|f| build_star_table(f, 120, 26, 25.0)).collect()
@@ -1299,16 +1505,35 @@ fn run_pipeline(
                 frames
                     .par_iter()
                     .zip(own.par_iter())
-                    .map(|(f, o)| measure_fwhm_search(f, o, 16, a.fwhm_search))
+                    .map(|(f, o)| {
+                        let cs: Vec<(usize, usize)> = if a.c_star > 0 && o.len() > a.c_star {
+                            let step = (o.len() / a.c_star).max(1);
+                            o.iter().copied().step_by(step).take(a.c_star).collect()
+                        } else {
+                            o.clone()
+                        };
+                        measure_fwhm_search(f, &cs, 16, a.fwhm_search)
+                    })
                     .collect()
             } else {
                 frames
                     .par_iter()
-                    .map(|f| measure_fwhm_search(f, &stars, 16, a.fwhm_search))
+                    .map(|f| measure_fwhm_search(f, &cstars, 16, a.fwhm_search))
                     .collect()
             };
             (probe, stars, fwhms)
         };
+    // Same stride subsample Python keeps in `_cs`; `fwhms` was measured on it,
+    // so the per-tile sharpness map indexes exactly these stars.
+    let cstars: Vec<(usize, usize)> = {
+        let mut v = stars.clone();
+        if a.c_star > 0 && v.len() > a.c_star {
+            let step = (v.len() / a.c_star).max(1);
+            v = v.iter().copied().step_by(step).take(a.c_star).collect();
+        }
+        v
+    };
+
     // ---- frame-to-frame registration --------------------------------------
     // Python's `measure_shifts` (core/drizzle.py) detects stars on every frame,
     // votes for the translation, then refines a similarity fit.  Same here.
@@ -1373,12 +1598,105 @@ fn run_pipeline(
     // of the good frames washes out the fine structures the stack exists to keep.
     let mut anchored: Vec<bool> = vec![true; frames.len()];
     let mut canvas_anchored = false;
-    if register && share.is_none() {
+
+    // ---- alignment cache (Python core/cache.py) ----------------------------
+    // Keyed on the frame signatures plus every option that changes the solve;
+    // the second run skips the star-to-star registration entirely.
+    let cache_root = dwt_rs::feat::cache_root(a.cache_dir.as_deref());
+    let cache_on = dwt_rs::feat::cache_enabled(a.cache)
+        && register
+        && share.is_none()
+        && a.geom.is_none()
+        && a.xdrz.is_none();
+    let cache_key = if cache_on {
+        let extra = vec![
+            ("crop".to_string(), a.crop.to_string()),
+            ("center".to_string(), format!("{:?}", center)),
+            ("limit".to_string(), a.limit.to_string()),
+            ("seed".to_string(), format!("{}", probe)),
+            ("n_star".to_string(), a.c_star.to_string()),
+            ("aligned".to_string(), "0".to_string()),
+            ("canvas".to_string(), a.canvas_from.clone().unwrap_or_default()),
+        ];
+        Some(dwt_rs::feat::frames_key(&fpaths, &extra))
+    } else {
+        None
+    };
+    let mut cache_hit = false;
+    if let Some(k) = cache_key.as_ref() {
+        if let Some(c) = dwt_rs::feat::AlignCache::load(&cache_root, k) {
+            if c.n() == frames.len() {
+                sims = c.to_sims();
+                anchored = c.keep.clone();
+                cache_hit = true;
+                println!(
+                    "[缓存] 命中上次的配准结果（{}/{} 帧，{}）；跳过测位移。要重测请加 --cache 0 或设 DWT_CACHE_OFF=1",
+                    c.keep.iter().filter(|v| **v).count(),
+                    frames.len(),
+                    cache_root.display()
+                );
+            }
+        }
+    }
+
+    if register && share.is_none() && !cache_hit {
         let t = Instant::now();
         // `--canvas-from` without `--geom`: solve each frame against the reference
         // product itself, so the transforms are already expressed on the output
         // grid and no bbox rebase is needed.
-        if a.geom.is_none() {
+        if let Some(xp) = a.xdrz.as_deref() {
+            // WBPP `.xdrz`: the PI alignment matrix gives a per-frame geometry.
+            // Python refines each frame against its own stars; the guess is
+            // projected through the probe frame so every transform lands on the
+            // same canvas.
+            let (table, bad) = dwt_rs::feat::xdrz_for(&fpaths, std::path::Path::new(xp))?;
+            let n_ok = table.iter().filter(|e| e.is_some()).count();
+            println!("[xdrz] 读入 {n_ok} 份几何数据（{}）", std::path::Path::new(xp).display());
+            if bad > 0 {
+                println!("[xdrz] {bad} 份无法解析，已跳过");
+            }
+            let ep = table
+                .get(probe)
+                .and_then(|e| e.clone())
+                .ok_or_else(|| format!("探针帧 #{} 在 .xdrz 里没有对应条目", probe))?;
+            // Python `dx = -ux`: the drizzle translation is the *negative* of
+            // the matrix translation, and `Sim.ux` is that drizzle `dx`.
+            let sp = Sim { ux: -ep.ux, uy: -ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
+            let pc = dwt_rs::register::centroids(&frames[probe], &stars, 8);
+            let mut refined = 0usize;
+            let mut direct = 0usize;
+            for i in 0..frames.len() {
+                match table.get(i).and_then(|e| e.clone()) {
+                    Some(e) => {
+                        let si = Sim { ux: -e.ux, uy: -e.uy, theta: e.theta, k: e.k, rms: 0.0, n: 0 };
+                        // probe -> frame: frame = si^-1(sp(probe)).
+                        let guess = si.inverse().compose(&sp);
+                        if i == probe {
+                            sims[i] = Sim::identity();
+                            continue;
+                        }
+                        match dwt_rs::feat::refine_sim(&frames[i], &pc, &guess) {
+                            Some(r) => {
+                                sims[i] = r;
+                                refined += 1;
+                            }
+                            None => {
+                                sims[i] = guess;
+                                direct += 1;
+                            }
+                        }
+                    }
+                    None => {
+                        anchored[i] = false;
+                        println!("[xdrz] 帧{i} 在 .xdrz 里无配对，排除出叠加");
+                    }
+                }
+            }
+            println!(
+                "[drizzle] 几何初值来自 WBPP .xdrz（逐帧用本帧星点精修）：精修 {refined} 帧，直接用初值 {direct} 帧"
+            );
+            canvas_anchored = true;
+        } else if a.geom.is_none() {
             if let Some(cim) = canvas_img.as_ref() {
                 let cstars = build_star_table(cim, 400, 26, 25.0);
                 let refc = dwt_rs::register::centroids(cim, &cstars, 8);
@@ -1528,21 +1846,53 @@ fn run_pipeline(
         }
         if !canvas_anchored {
             let refc = dwt_rs::register::centroids(&frames[probe], &stars, 8);
+            // Adjudicate `theta` against `theta+180` on held-out stars instead of
+            // taking whichever solution happens to keep the most inliers: a
+            // meridian flip is a real 176..179 deg solution and must survive, a
+            // coincidental asterism match must not (see register::estimate_decided).
+            let mut prior_theta = 0.0f32;
+            let mut dropped: Vec<(usize, String)> = Vec::new();
             for (i, f) in frames.iter().enumerate() {
                 if i == probe {
                     continue;
                 }
                 let own = build_star_table(f, 120, 26, 25.0);
                 let c = dwt_rs::register::centroids(f, &own, 8);
-                match dwt_rs::register::estimate(&refc, &c, 64.0) {
+                let d = dwt_rs::register::estimate_decided(
+                    &refc,
+                    &c,
+                    64.0,
+                    (f.w as f32, f.h as f32),
+                    Some(prior_theta),
+                );
+                match d.sim {
                     Some(s) => {
+                        let ev: Vec<String> = d
+                            .hyps
+                            .iter()
+                            .map(|h| format!("{} {}/{}", h.label, h.n_hold, fmt_px(h.rms_hold)))
+                            .collect();
+                        let ch = d.chosen.map(|k| d.hyps[k]).unwrap_or(d.hyps[0]);
                         println!(
-                            "[配准] 帧{i}  dx={:+.2} dy={:+.2} rot={:+.3}deg k={:.5} 匹配{} rms={:.2}px",
-                            s.ux, s.uy, s.theta, s.k, s.n, s.rms
+                            "[配准] 帧{i}  dx={:+.2} dy={:+.2} rot={:+.3}deg k={:.5} 匹配{} rms={:.2}px 留出{}/{}px 假设[{}]",
+                            s.ux,
+                            s.uy,
+                            s.theta,
+                            s.k,
+                            s.n,
+                            s.rms,
+                            ch.n_hold,
+                            fmt_px(ch.rms_hold),
+                            ev.join(" ")
                         );
                         sims[i] = s;
+                        prior_theta = s.theta;
                     }
-                    None => println!("[配准] 帧{i} 匹配失败，退回恒等变换"),
+                    None => {
+                        println!("[配准] 帧{i} 排除：{}", d.reason);
+                        anchored[i] = false;
+                        dropped.push((i, d.reason));
+                    }
                 }
             }
             // Everything was solved relative to the probe frame; rebase onto the
@@ -1556,11 +1906,16 @@ fn run_pipeline(
             }
             let tmax = sims.iter().map(|s| s.theta.abs()).fold(0.0f32, f32::max);
             let kmax = sims.iter().map(|s| (s.k - 1.0).abs()).fold(0.0f32, f32::max);
+            let solved = frames.len() - dropped.len();
             println!(
-                "[配准] {} 帧  最大旋转 {tmax:.3}deg  最大尺度偏差 {kmax:.2}  用时 {:.2}s",
+                "[配准] {} 帧，成功 {solved}，排除 {}，最大旋转 {tmax:.3}deg  最大尺度偏差 {kmax:.2}  用时 {:.2}s",
                 frames.len(),
+                dropped.len(),
                 t.elapsed().as_secs_f32()
             );
+            for (i, why) in &dropped {
+                println!("[配准] 排除明细：帧{i} {why}");
+            }
             // A per-frame 180 deg flip is legitimate (meridian flip), and a
             // cross-night run can change pixel scale by a couple of percent, so
             // absolute rotation/scale are diagnostics only.  What must not pass
@@ -1578,6 +1933,13 @@ fn run_pipeline(
                 .count();
             if broken > 0 {
                 return Err(format!("{broken} 帧的相似变换非法（旋转/尺度/平移非有限值或越界），拒绝出图"));
+            }
+        }
+        if let Some(k) = cache_key.as_ref() {
+            let ac = dwt_rs::feat::AlignCache::from_sims(&sims, &anchored);
+            match ac.save(&cache_root, k) {
+                Ok(()) => println!("[缓存] 已保存配准结果（{} 帧 → {}）", ac.n(), cache_root.display()),
+                Err(e) => println!("[缓存] 保存失败：{e}"),
             }
         }
     }
@@ -1614,6 +1976,7 @@ fn run_pipeline(
         }
         let mut src: Vec<Option<Img>> = std::mem::take(&mut frames).into_iter().map(Some).collect();
         frames = keep.iter().map(|&i| src[i].take().expect("frame taken twice")).collect();
+        fpaths = keep.iter().map(|&i| fpaths[i].clone()).collect();
         sims = keep.iter().map(|&i| sims[i]).collect();
         fwhms = keep.iter().map(|&i| fwhms[i]).collect();
         sigmas = keep.iter().map(|&i| sigmas[i]).collect();
@@ -1638,6 +2001,7 @@ fn run_pipeline(
             let mut src: Vec<Option<Img>> =
                 std::mem::take(&mut frames).into_iter().map(Some).collect();
             frames = keep.iter().map(|&i| src[i].take().expect("frame taken twice")).collect();
+            fpaths = keep.iter().map(|&i| fpaths[i].clone()).collect();
             sims = keep.iter().map(|&i| sims[i]).collect();
             fwhms = keep.iter().map(|&i| fwhms[i]).collect();
             sigmas = keep.iter().map(|&i| sigmas[i]).collect();
@@ -1939,16 +2303,80 @@ fn run_pipeline(
     };
     // 两遍加权（Python pws.py:4665-4690 `two_pass`）：先用 64×64 瓦片清晰度场
     // （`_local_sharp_maps`）替代标量 C，再跑一遍加权。
-    let tiles: Option<Vec<Vec<f32>>> = if a.two_pass {
-        match dwt_rs::pws::local_sharp_maps(&frames, &plan_r, 64) {
+    let tile_blk = if a.sharp_tiles >= 2 {
+        (plan_r.w.min(plan_r.h) as f32 / a.sharp_tiles as f32).round().max(8.0) as usize
+    } else {
+        64
+    };
+    let tiles: Option<Vec<Vec<f32>>> = if a.sharp_tiles >= 2 {
+        // Python measures per-star FWHM on each frame (`measure_fwhm_each`) and
+        // bins that into the tile grid; the frame median (`fwhms`) is not enough
+        // for a spatial map.  `per_frame_stars` uses a different table per frame,
+        // so it cannot be binned against the probe stars.
+        let each: Option<Vec<Vec<f32>>> = if a.per_frame_stars {
+            None
+        } else {
+            Some(
+                frames
+                    .par_iter()
+                    .map(|f| measure_fwhm_each(f, &cstars, 16, a.fwhm_search))
+                    .collect(),
+            )
+        };
+        let maps = each.and_then(|ev| {
+            dwt_rs::feat::sharp_tile_maps(
+                &cstars,
+                &ev,
+                &c,
+                frames[0].w,
+                frames[0].h,
+                plan_r.w,
+                plan_r.h,
+                a.sharp_tiles,
+            )
+        });
+        match maps {
             Some(t) => {
                 let mn = t.iter().flatten().fold(f32::INFINITY, |m, v| m.min(*v));
                 let mx = t.iter().flatten().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
-                println!("[两遍] 瓦片清晰度场 64px  {} 帧 范围 {:.3}~{:.3}", t.len(), mn, mx);
+                println!(
+                    "[清晰度] 逐瓦片 {}×{} 格（{} 帧，源 {}×{} → 画布 {}×{}） 范围 {:.3}~{:.3}",
+                    a.sharp_tiles,
+                    a.sharp_tiles,
+                    t.len(),
+                    frames[0].w,
+                    frames[0].h,
+                    plan_r.w,
+                    plan_r.h,
+                    mn,
+                    mx
+                );
                 Some(t)
             }
             None => {
-                println!("[两遍] 帧数不足或瓦片太少，退回标量 C");
+                println!("[清晰度] 逐瓦片 FWHM 不足（星太少或按帧重选星表），退回全帧标量 C");
+                None
+            }
+        }
+    } else if a.two_pass {
+        match dwt_rs::pws::local_sharp_maps(&frames, &plan_r, tile_blk) {
+            Some(t) => {
+                let mn = t.iter().flatten().fold(f32::INFINITY, |m, v| m.min(*v));
+                let mx = t.iter().flatten().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                println!(
+                    "{} {}px 瓦片（≈{}×{} 格）  {} 帧 范围 {:.3}~{:.3}",
+                    if a.sharp_tiles >= 2 { "[清晰度] 逐瓦片" } else { "[两遍] 瓦片清晰度场" },
+                    tile_blk,
+                    plan_r.w.div_ceil(tile_blk),
+                    plan_r.h.div_ceil(tile_blk),
+                    t.len(),
+                    mn,
+                    mx
+                );
+                Some(t)
+            }
+            None => {
+                println!("[清晰度] 帧数不足或瓦片太少，退回标量 C");
                 None
             }
         }
@@ -2521,7 +2949,10 @@ fn run_pipeline(
     let sig_ok: Vec<f32> = sigmas.iter().copied().filter(|v| v.is_finite()).collect();
     let neff_ok: Vec<f32> = neff.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
     let fwhm_output = {
-        let probe: Vec<(usize, usize)> = stars.iter().copied().take(48).collect();
+        // `stars` are in input-frame coordinates; after `--crop` the product is a
+        // sub-rectangle, so measure on stars detected in the product itself
+        // (the tuner only needs a consistent ruler for the same crop).
+        let probe = build_star_table(&image, 80, 26, 25.0);
         let v = if probe.is_empty() { f32::NAN } else { measure_fwhm_search(&image, &probe, 16, 0) };
         if v.is_finite() && v > 0.0 { Some(v as f64) } else { None }
     };
@@ -2565,6 +2996,19 @@ fn run_pipeline(
     println!("[输出] {}  {}x{}  值域 {:.4e}~{:.4e}", path.display(), image.w, image.h,
         image.d.iter().cloned().fold(f32::INFINITY, f32::min),
         image.d.iter().cloned().fold(0.0f32, f32::max));
+    // Python prints this line right after the product (`pws.py:5360`); the tune
+    // driver parses it to rank candidates, so keep the exact wording.
+    if let (Some(fo), Some(fs)) = (diag.fwhm_output, diag.fwhm_frame_median) {
+        let gain = if fs > 0.0 { (1.0 - fo / fs) * 100.0 } else { 0.0 };
+        println!(
+            "成品星点 FWHM {:.2}px 单帧中位 {:.2}px 改善 {:+.2}%  N_eff 中位 {:.2}  排异剔除率 {:.2}%",
+            fo,
+            fs,
+            gain,
+            diag.neff_median.unwrap_or(0.0),
+            diag.rej_rate.unwrap_or(0.0) * 100.0
+        );
+    }
 
     // ---- diagnostic maps --------------------------------------------------
     // Python keeps the R support field at (at most) half resolution and zooms it
@@ -2681,6 +3125,81 @@ fn run_pipeline(
                 }
                 println!("[输出] {}  {}x{}  裁边 x={x0} y={y0}", cpath.display(), bw, bh);
             }
+        }
+    }
+
+    // ---- native 1x copy (Python `native_1x`, pws.py:5487) -----------------
+    // Losing the drizzle gain on purpose: NxN block mean of the finished stack,
+    // so the "native" product is directly comparable with the input sampling.
+    if a.native_1x > 0 {
+        let fx = if will_drz {
+            out_plan.map(|p| p.s.round().max(1.0) as usize).unwrap_or(1)
+        } else {
+            1
+        };
+        if fx > 1 {
+            let b = dwt_rs::feat::block_mean(&image, fx);
+            let bmeta = OutMeta {
+                total_exp: expts.iter().sum(),
+                ncombine: frames.len() as u32,
+                stack_mode: format!("PWS A={} B={} 1x", a.a_exp, a.b_exp),
+                keywords: keywords.clone(),
+                properties: aggregate_properties(&metas),
+            };
+            let one = a.out.join(format!("{stem}_1x.xisf"));
+            write_xisf(&one, &b, &bmeta)?;
+            println!(
+                "[输出] 原生尺寸副本 {}  {}×{}（由 {fx}× 块平均 {}×{}）",
+                one.display(),
+                b.w,
+                b.h,
+                fx,
+                fx
+            );
+            if neff.len() == image.d.len() {
+                let nb = dwt_rs::feat::block_mean(
+                    &Img { w: image.w, h: image.h, d: neff.clone() },
+                    fx,
+                );
+                write_npy_f32(&a.out.join(format!("{stem}_1x_neff.npy")), &nb.d, nb.h, nb.w)?;
+            }
+            if rfield.d.len() == image.d.len() {
+                let rb = dwt_rs::feat::block_mean(&rfield, fx);
+                write_npy_f32(&a.out.join(format!("{stem}_1x_R.npy")), &rb.d, rb.h, rb.w)?;
+            }
+        } else {
+            println!("[输出] 另存原尺寸：当前就是 1×，无需再缩");
+        }
+    }
+
+    // ---- reference match (`--match`, Python matchref.apply) ----------------
+    if let Some(rp) = a.match_ref.as_deref() {
+        match read_xisf_luma(std::path::Path::new(rp)) {
+            Ok((_m, reff)) => match dwt_rs::feat::match_to_ref(&image, &reff) {
+                Ok((mo, sim)) => {
+                    let mprops = aggregate_properties(&metas);
+                    let mmeta = OutMeta {
+                        total_exp: expts.iter().sum(),
+                        ncombine: frames.len() as u32,
+                        stack_mode: format!("PWS A={} B={} match", a.a_exp, a.b_exp),
+                        keywords: keywords.clone(),
+                        properties: mprops,
+                    };
+                    let mp = a.out.join(format!("{stem}_match.xisf"));
+                    write_xisf(&mp, &mo, &mmeta)?;
+                    println!(
+                        "[裁切] 匹配参考 {}  {}×{}  尺度 {:.4} 旋转 {:+.3}°  覆盖 {}",
+                        mp.display(),
+                        mo.w,
+                        mo.h,
+                        sim.k,
+                        sim.theta,
+                        sim.n
+                    );
+                }
+                Err(e) => println!("[裁切] 失败：{e}"),
+            },
+            Err(e) => println!("[裁切] 失败：读参考图 {rp}: {e}"),
         }
     }
 
@@ -3087,6 +3606,62 @@ mod nan_sort_tests {
         let first_nan = order.iter().position(|&i| vals[i].is_nan()).unwrap();
         assert!(order[first_nan..].iter().all(|&i| vals[i].is_nan()));
         assert_eq!(order.len() - first_nan, 29);
+    }
+
+    /// Parity flags: every newly wired option parses to the documented field.
+    #[test]
+    fn parity_flags_parse() {
+        let argv: Vec<String> = [
+            "--photos", "P", "--out", "O", "--tune", "3", "--tune-a", "10, 14", "--tune-jobs", "4",
+            "--native-1x", "--sharp-tiles", "6", "--xdrz", "X", "--match", "M", "--cache", "0",
+            "--cache-dir", "C", "--frames-dir", "F", "--keep-frames", "--c-star", "16",
+            "--cfa-grid", "own",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let a = parse_args_from(argv).unwrap();
+        assert_eq!(a.tune, 3);
+        assert_eq!(a.tune_a, "10, 14");
+        assert_eq!(a.tune_jobs, 4);
+        assert_eq!(a.native_1x, 1);
+        assert_eq!(a.sharp_tiles, 6);
+        assert_eq!(a.xdrz.as_deref(), Some("X"));
+        assert_eq!(a.match_ref.as_deref(), Some("M"));
+        assert!(!a.cache);
+        assert_eq!(a.cache_dir.as_deref(), Some("C"));
+        assert_eq!(a.frames_dir.as_deref(), Some("F"));
+        assert!(a.keep_frames);
+        assert_eq!(a.c_star, 16);
+        assert_eq!(a.cfa_grid.as_deref(), Some("own"));
+    }
+
+    /// `--native-1x` without a value means 1 (same boolean-ish convention as
+    /// the other switches), and `--cache` without a value means on.
+    #[test]
+    fn parity_switches_accept_bare_form() {
+        let argv: Vec<String> =
+            ["--photos", "P", "--native-1x", "--cache"].iter().map(|s| s.to_string()).collect();
+        let a = parse_args_from(argv).unwrap();
+        assert_eq!(a.native_1x, 1);
+        assert!(a.cache);
+        // `--cache` default is already true; the explicit 0 form above must win.
+    }
+
+    /// The new fields keep Python's "off" defaults.
+    #[test]
+    fn parity_defaults_are_off() {
+        let a = Args::default();
+        assert_eq!(a.tune, 0);
+        assert_eq!(a.tune_a, "10,14,20");
+        assert_eq!(a.tune_jobs, 2);
+        assert_eq!(a.native_1x, 0);
+        assert_eq!(a.sharp_tiles, 0);
+        assert!(a.xdrz.is_none() && a.match_ref.is_none() && a.frames_dir.is_none());
+        assert!(!a.keep_frames);
+        assert_eq!(a.c_star, 64);
+        assert!(a.cache);
+        assert_eq!(a.cfa_grid.as_deref(), Some("shared"));
     }
 
     /// 全是 NaN 也不能崩，并且保持原顺序（全序下互相相等，稳定排序）。

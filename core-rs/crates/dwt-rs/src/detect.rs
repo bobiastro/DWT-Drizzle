@@ -464,6 +464,30 @@ pub fn measure_fwhm_search(
     }
 }
 
+/// Per-star FWHM, aligned with `stars` (`NaN` where the fit failed).
+/// Python's `measure_fwhm_each` — used by `--sharp-tiles`, which needs the
+/// spatial distribution, not just the frame median.
+pub fn measure_fwhm_each(
+    img: &Img,
+    stars: &[(usize, usize)],
+    half: usize,
+    search: usize,
+) -> Vec<f32> {
+    stars
+        .par_iter()
+        .map(|&(x, y)| {
+            if x < half || y < half || x + half >= img.w || y + half >= img.h {
+                return f32::NAN;
+            }
+            let (cx, cy) = recenter_brightest(img, x, y, half, search);
+            match fwhm_at(img, cx, cy, half) {
+                Some(v) if v.is_finite() && v > 0.5 && v < 40.0 => v,
+                _ => f32::NAN,
+            }
+        })
+        .collect()
+}
+
 /// Background noise sigma used for the `S` term (`_noise_sigma` in `core/pws.py`):
 /// robust sigma of first differences on a 2x2 subsample, scaled by 1/sqrt(2).
 pub fn noise_sigma(img: &Img) -> f32 {
