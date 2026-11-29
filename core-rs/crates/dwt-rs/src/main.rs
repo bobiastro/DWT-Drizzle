@@ -867,7 +867,23 @@ fn run_driver() -> Result<(), String> {
     // reproduces the same decision for well-corrected data while still catching
     // a genuinely mis-registered OSC train.
     if a.cfa_drizzle {
-        return Err("--cfa-drizzle（Python cfadz：三平面单遍 CFA drizzle）尚未实现；请改用 --cfa-raw on + 三通道逐遍（等价于 Python 未开 --cfa-drizzle 的路径）".into());
+        // Python `core/pws.py:3053`：cfadz 在逐通道循环**之前**用整组原始 CFA 帧跑一次，
+        // 然后 break 出那个循环 —— 三平面共用一次配准/权重/覆盖计数。
+        let pat = match pattern.as_deref() {
+            Some(p) => p.to_string(),
+            None => {
+                return Err(
+                    "--cfa-drizzle 需要拜耳阵列：用 --cfa auto 或直接指定 RGGB/BGGR/GRBG/GBRG"
+                        .into(),
+                )
+            }
+        };
+        pick_filter(&mut files, &a);
+        if a.limit > 0 && files.len() > a.limit {
+            files.truncate(a.limit);
+        }
+        let center = resolve_center(&files, &a)?;
+        return run_cfadz(&a, files, center, &pat);
     }
     let deb = a.cfa_debayer.trim().to_ascii_lowercase();
     if pattern.is_some() && !deb.is_empty() && deb != "bilinear" && deb != "plane" {
@@ -1146,6 +1162,554 @@ impl Drop for FrameStore {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Python `core/cfadz.py::run_group` 的 Rust 版：**三平面单遍** CFA drizzle。
+///
+/// 与逐通道路径的全部差别只在「配准解、权重、覆盖计数只算一遍」：
+///   · 只在 G 平面上量几何（Python 同样如此），dx/dy/θ 三平面共用；
+///   · k 强制 1（`k≠1` 会让 2×2 相位格与输出格拍频）；pixfrac 强制 1.0；
+///   · C/S 权重来自 G 平面（`--cfa-weights` 在单遍路径下没有 per-channel 的含义）；
+///   · R 场一张，三平面共用；
+///   · 累加在 `dwt_rs::cfadz`，逐字节对齐 Python 的 `_band_one`（含它那两处
+///     「角度当弧度」和 `out = 桶均值 / Σcnt` 的口径）。
+/// 对照用的注入几何（`DWT_CFADZ_GEO` → Python `dump_geo.py` 的产物）。
+///
+/// 只在调试时用：它把 Python 侧量到的天空基准/逐帧 off/位移/旋转/C/S/相位
+/// 系数/画布直接喂给本文件的累加器，用来把「drizzle 数学是否一致」与
+/// 「两边配准器给出的 dx/dy 不同」这两件事分开。不设该变量时完全不生效。
+struct GeoRow {
+    dx: f32,
+    dy: f32,
+    theta: f32,
+    cw: f32,
+    sn: f32,
+    off: f32,
+    pfac: [f32; 4],
+}
+
+struct Geo {
+    path: String,
+    rows: Vec<(String, GeoRow)>,
+    sky0: f32,
+    ox: f32,
+    oy: f32,
+    plan_w: usize,
+    plan_h: usize,
+}
+
+impl Geo {
+    fn row(&self, p: &std::path::Path) -> Option<&GeoRow> {
+        let name = p.file_name()?.to_string_lossy().to_string();
+        self.rows.iter().find(|(n, _)| *n == name).map(|(_, r)| r)
+    }
+}
+
+fn geo_load() -> Option<Geo> {
+    let path = std::env::var("DWT_CFADZ_GEO").ok()?;
+    let txt = std::fs::read_to_string(&path).ok()?;
+    let mut lines = txt.lines();
+    let head = lines.next()?;
+    let hv: Vec<&str> = head.trim_start_matches('#').split_whitespace().collect();
+    if hv.len() < 7 {
+        return None;
+    }
+    let plan_h: usize = hv[3].parse().ok()?;
+    let plan_w: usize = hv[4].parse().ok()?;
+    let ox: f32 = hv[5].parse().ok()?;
+    let oy: f32 = hv[6].parse().ok()?;
+    let sky0: f32 = hv[7].parse().ok()?;
+    let mut rows = Vec::new();
+    for ln in lines {
+        let f: Vec<&str> = ln.split('\t').collect();
+        if f.len() < 12 {
+            continue;
+        }
+        let p = |i: usize| -> f32 { f[i].parse().unwrap_or(f32::NAN) };
+        rows.push((
+            f[0].to_string(),
+            GeoRow {
+                dx: p(1),
+                dy: p(2),
+                theta: p(3),
+                cw: p(5),
+                sn: p(6),
+                off: p(7),
+                pfac: [p(8), p(9), p(10), p(11)],
+            },
+        ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(Geo { path, rows, sky0, ox, oy, plan_w, plan_h })
+}
+
+fn run_cfadz(
+    a: &Args,
+    files: Vec<PathBuf>,
+    center: Option<(usize, usize)>,
+    pattern: &str,
+) -> Result<(), String> {
+    let t_all = Instant::now();
+    let cm = dwt_rs::cfadz::colmap(pattern)
+        .ok_or_else(|| format!("--cfa-drizzle：拜耳阵列 {pattern} 无法解析"))?;
+    let s = a.cfa_drizzle_scale.round().max(1.0) as usize;
+    let pixfrac = 1.0f32;
+    if files.is_empty() {
+        return Err("--cfa-drizzle：没有输入帧".into());
+    }
+    if files.iter().any(|f| cfa::channel_from_path(f).is_some()) {
+        return Err("--cfa-drizzle 需要原始 CFA 帧；已拆通道（__R/__G/__B）的输入请走逐通道路径".into());
+    }
+    let wmode = a.cfa_weights.trim().to_ascii_lowercase();
+    if wmode == "own" {
+        println!("[CFA-DZ] --cfa-weights own 在单遍路径下没有 per-channel 的含义：配准与 C/S 只在 G 平面上量一次（Python 同）");
+    }
+    println!(
+        "[CFA-DZ] 单遍 CFA drizzle：{pattern}  {s}×  pixfrac {pixfrac}  三平面共用一次配准/权重/覆盖计数"
+    );
+
+    // ---- 读帧（Python `prepare_frames`：crop → 曝光归一 → 天空/噪声测量）----
+    let t = Instant::now();
+    let loaded: Result<Vec<(f64, Img, XisfMeta)>, String> = files
+        .par_iter()
+        .map(|f| {
+            let (meta, img) = read_xisf(f)?;
+            let kw = |k: &str| -> Option<String> {
+                meta.keywords
+                    .iter()
+                    .find(|k2| k2.name == k)
+                    .map(|k2| k2.value.trim_matches('\'').trim().to_string())
+            };
+            let expt = kw("EXPTIME")
+                .or_else(|| kw("EXPOSURE"))
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(EXPTIME_REF);
+            let typ = kw("IMAGETYP").unwrap_or_default();
+            if !typ.is_empty() && !matches!(typ.as_str(), "LIGHT" | "Light" | "LightFrame" | "OBJECT")
+            {
+                return Err(format!("{}: not a light frame ({typ})", f.display()));
+            }
+            Ok((expt, img, meta))
+        })
+        .collect();
+    let loaded = loaded?;
+    let metas: Vec<XisfMeta> = loaded.iter().map(|(_, _, m)| m.clone()).collect();
+    let (expts, full): (Vec<f64>, Vec<Img>) = loaded.into_iter().map(|(e, i, _)| (e, i)).unzip();
+    let (fh, fw) = (full[0].h, full[0].w);
+    let crop = a.crop.min(fh).min(fw);
+    let (cy, cx) = center.unwrap_or((fh / 2, fw / 2));
+    let (h, w) = if crop == 0 { (fh, fw) } else { (crop, crop) };
+    let y0 = if crop == 0 {
+        0
+    } else {
+        (cy as i64 - crop as i64 / 2).max(0).min((fh - crop) as i64) as usize
+    };
+    let x0 = if crop == 0 {
+        0
+    } else {
+        (cx as i64 - crop as i64 / 2).max(0).min((fw - crop) as i64) as usize
+    };
+    println!(
+        "[CFA-DZ] 读帧完成 {:.1}s  {w}×{h}  {} 帧（窗口 y={y0} x={x0}）",
+        t.elapsed().as_secs_f32(),
+        full.len()
+    );
+    let built: Vec<(Img, f32, f32)> = full
+        .par_iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let mut d = src.crop(x0, y0, w, h);
+            let k = (EXPTIME_REF / expts[i]) as f32;
+            if (k - 1.0).abs() > 1e-9 {
+                for v in &mut d.d {
+                    *v *= k;
+                }
+            }
+            let sky = median_strided(&d, 4);
+            let sig = noise_sigma(&d);
+            if a.bgdeg > 0 {
+                let _ = bggrad::flatten(&mut d, a.bgdeg);
+            }
+            (d, sky, sig)
+        })
+        .collect();
+    drop(full);
+    let n = built.len();
+    let mut frames: Vec<Img> = Vec::with_capacity(n);
+    let mut skies: Vec<f32> = Vec::with_capacity(n);
+    let mut sigmas: Vec<f32> = Vec::with_capacity(n);
+    for (d, sky, sig) in built {
+        frames.push(d);
+        skies.push(sky);
+        sigmas.push(sig);
+    }
+    // 天空基准 = 最接近中位的那一帧（Python prepare_frames）
+    let sky_med = median_of(&skies);
+    let anchor = (0..n)
+        .min_by(|&i, &j| (skies[i] - sky_med).abs().total_cmp(&(skies[j] - sky_med).abs()))
+        .unwrap();
+    let mut sky0 = skies[anchor];
+    let mut offs: Vec<f32> = skies.iter().map(|v| v - sky0).collect();
+    // 对照用：DWT_CFADZ_GEO 指向 Python `dump_geo.py` 的产物，直接复用它的
+    // 天空基准/逐帧 off/几何/C/S/相位系数/画布，用来把「drizzle 数学」与
+    // 「配准器差异」分开考察。不设该环境变量时完全走本文件的实现。
+    let geo = geo_load();
+    if let Some(g) = &geo {
+        sky0 = g.sky0;
+        for (i, f) in files.iter().enumerate() {
+            if let Some(r) = g.row(f) {
+                offs[i] = r.off;
+            }
+        }
+        println!("[CFA-DZ] 注入对照几何：{} 帧 来自 {}", g.rows.len(), g.path);
+    }
+    for (i, d) in frames.iter_mut().enumerate() {
+        let off = offs[i];
+        if off != 0.0 {
+            for v in &mut d.d {
+                *v -= off;
+            }
+        }
+    }
+    println!(
+        "[CFA-DZ] 天空 {:.4e}~{:.4e}  基准帧 #{anchor}={sky0:.4e}  噪声中位 {:.4e}",
+        skies.iter().cloned().fold(f32::INFINITY, f32::min),
+        skies.iter().cloned().fold(0.0f32, f32::max),
+        median_of(&sigmas)
+    );
+
+    // ---- 配准：只在 G 平面上量几何 ----------------------------------------
+    let t = Instant::now();
+    let g0 = cfa::plane(&frames[0], pattern, 'G', 0, 0)?;
+    let stars = build_star_table(&g0, 120, 26, 25.0);
+    if stars.is_empty() {
+        return Err("--cfa-drizzle：参考帧 G 平面上一颗星都没检出".into());
+    }
+    let refc = dwt_rs::register::centroids(&g0, &stars, 8);
+    let mut sims: Vec<Sim> = vec![Sim::identity(); n];
+    let mut prior_theta = 0.0f32;
+    let mut solved = 1usize;
+    let max_shift = w.max(h) as f32;
+    for i in 1..n {
+        if let Some(g) = &geo {
+            if let Some(r) = g.row(&files[i]) {
+                sims[i] = Sim {
+                    ux: -r.dx,
+                    uy: -r.dy,
+                    theta: r.theta,
+                    k: 1.0,
+                    n: 0,
+                    rms: 0.0,
+                };
+                solved += 1;
+                continue;
+            }
+        }
+        let gi = cfa::plane(&frames[i], pattern, 'G', 0, 0)?;
+        let own = build_star_table(&gi, 120, 26, 25.0);
+        let c = dwt_rs::register::centroids(&gi, &own, 8);
+        let d = dwt_rs::register::estimate_decided(
+            &refc,
+            &c,
+            max_shift,
+            (w as f32, h as f32),
+            Some(prior_theta),
+        );
+        match d.sim {
+            Some(sm) => {
+                println!(
+                    "[CFA-DZ] 帧{i}  ux={:+.2} uy={:+.2} rot={:+.3}deg 匹配{} rms={:.2}px 留出{}",
+                    sm.ux, sm.uy, sm.theta, sm.n, sm.rms,
+                    d.chosen.map(|k| d.hyps[k].n_hold).unwrap_or(0)
+                );
+                sims[i] = sm;
+                prior_theta = sm.theta;
+                solved += 1;
+            }
+            None => println!("[CFA-DZ] 帧{i} 无法锚定（{}），按恒等几何参与（Python 用前后帧插值）", d.reason),
+        }
+    }
+    println!(
+        "[CFA-DZ] 配准 {:.1}s  有效 {solved}/{n}  参考星 {}/{}",
+        t.elapsed().as_secs_f32(),
+        refc.len(),
+        stars.len()
+    );
+
+    // ---- C / S：清晰度在 G 平面上量（原始 CFA 帧上是棋盘格，星点拟合必然失败）----
+    let mut fw: Vec<f32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let gi = if i == 0 { g0.clone() } else { cfa::plane(&frames[i], pattern, 'G', 0, 0)? };
+        let v = measure_fwhm_each(&gi, &stars, 16, a.fwhm_search);
+        let mut ok: Vec<f32> = v.into_iter().filter(|x| x.is_finite() && *x > 0.1).collect();
+        fw.push(if ok.is_empty() { f32::NAN } else { median(&mut ok) });
+    }
+    let okf: Vec<f32> = fw.iter().copied().filter(|v| v.is_finite()).collect();
+    let fmed = if okf.is_empty() { 6.0 } else { median_of(&okf) };
+    let c: Vec<f32> =
+        fw.iter().map(|v| if v.is_finite() && *v > 0.0 { fmed / *v } else { 1.0 }).collect();
+    let sig_med = median_of(&sigmas);
+    let mut sn: Vec<f32> = sigmas.iter().map(|v| sig_med / v.max(1e-30)).collect();
+    let mut c: Vec<f32> = c;
+    if let Some(g) = &geo {
+        for (i, f) in files.iter().enumerate() {
+            if let Some(r) = g.row(f) {
+                c[i] = r.cw;
+                sn[i] = r.sn;
+            }
+        }
+    }
+    println!(
+        "[CFA-DZ] 清晰度 C {:.3}~{:.3}  信噪比 S {:.3}~{:.3}  FWHM 中位 {fmed:.2}px",
+        c.iter().cloned().fold(f32::INFINITY, f32::min),
+        c.iter().cloned().fold(0.0f32, f32::max),
+        sn.iter().cloned().fold(f32::INFINITY, f32::min),
+        sn.iter().cloned().fold(0.0f32, f32::max)
+    );
+
+    // ---- R 场：一张，三平面共用（Python 也只在 G 参考像上建一次）----------
+    let sigma_psf = fmed / 2.3548;
+    // Python cfadz：`star_grow = star_grow_pct * sigma_psf`（pct 默认 100）——
+    // 它把「σ 倍数」与「像素」两种口径混用了，这里照抄，不做修正。
+    let star_grow = a.star_grow * sigma_psf;
+    let (rf, rinfo) = build_r_field_ext(
+        &g0,
+        sigma_psf,
+        a.r_floor,
+        2.0,
+        16.0,
+        1.0,
+        star_grow,
+        R_DEC,
+        a.dump_r.as_ref().map(std::path::Path::new),
+        a.r_mode,
+        a.r_win,
+        a.r_k,
+    );
+    println!(
+        "[CFA-DZ] R 场 σ_psf={:.2}px 半径={}  R 中值 {:.3}  R>0.5 {:.2}%",
+        rinfo.sigma_psf,
+        rinfo.win,
+        rinfo.r_mean,
+        rinfo.r_gt50 * 100.0
+    );
+    // 对照用：DWT_CFADZ_R 指向 Python 落盘的 R 场（native 网格 float32），
+    // 直接替换本文件的 R，用来隔离「R 场口径」对 PWS 权重的放大效应。
+    let mut rf = rf;
+    if let Ok(p) = std::env::var("DWT_CFADZ_R") {
+        let bytes = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
+        if bytes.len() != w * h * 4 {
+            return Err(format!(
+                "DWT_CFADZ_R: 期望 {} 字节（{w}×{h} float32），实得 {}",
+                w * h * 4,
+                bytes.len()
+            ));
+        }
+        let mut d = Vec::with_capacity(w * h);
+        for c in bytes.chunks_exact(4) {
+            d.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        println!("[CFA-DZ] 注入对照 R 场 {w}×{h} 来自 {p}");
+        rf = Img::from_vec(w, h, d);
+    }
+
+    // ---- 画布（Python `plan_output_rot`，margin=1）+ R 场最近邻上采样 -------
+    let plan = match &geo {
+        Some(g) => Plan { s: s as f32, ox: g.ox, oy: g.oy, w: g.plan_w, h: g.plan_h },
+        None => Plan::new_sim(w, h, &sims, s as f32, 1.0, Some((0, 0))),
+    };
+    let (pw, phh) = (plan.w, plan.h);
+    println!("[CFA-DZ] 画布 {pw}×{phh}  ox={:.2} oy={:.2}", plan.ox, plan.oy);
+    let mut r_out = Img::new(pw, phh);
+    for yy in 0..phh {
+        let sy = (((yy as f64 - plan.oy as f64) / s as f64) as i64).clamp(0, rf.h as i64 - 1)
+            as usize;
+        for xx in 0..pw {
+            let sx = (((xx as f64 - plan.ox as f64) / s as f64) as i64).clamp(0, rf.w as i64 - 1)
+                as usize;
+            r_out.d[yy * pw + xx] = rf.d[sy * rf.w + sx];
+        }
+    }
+
+    // ---- 相位平衡（`_pfac`）与逐帧几何 -------------------------------------
+    let kk = vec![1.0f32; n]; // Python：CFA drizzle 固定 k=1
+    let mut fgeo: Vec<dwt_rs::cfadz::FrameIn> = Vec::with_capacity(n);
+    for i in 0..n {
+        let pf = dwt_rs::cfadz::phase_factors(&frames[i], offs[i]);
+        let pfac = match geo.as_ref().and_then(|g| g.row(&files[i])) {
+            Some(r) => r.pfac,
+            None => pf,
+        };
+        fgeo.push(dwt_rs::cfadz::FrameIn {
+            ux: sims[i].ux,
+            uy: sims[i].uy,
+            theta: sims[i].theta,
+            k: 1.0,
+            off: offs[i],
+            pfac,
+        });
+    }
+    println!("[CFA-DZ] 相位平衡：4 个分组的中位已按帧对齐（Python `_pfac` 口径）");
+
+    // ---- 单遍累加 ---------------------------------------------------------
+    let pad = dwt_rs::cfadz::band_pad(s, pixfrac, &kk);
+    let br = dwt_rs::cfadz::band_rows(pw, n);
+    let t = Instant::now();
+    let cfg = dwt_rs::cfadz::Cfg {
+        plan: &plan,
+        colmap: cm,
+        s,
+        pixfrac,
+        pad,
+        band_rows: br,
+        a_exp: a.a_exp,
+        b_exp: a.b_exp,
+        c: &c,
+        sn: &sn,
+        r_out: &r_out,
+        sky0,
+    };
+    let out = dwt_rs::cfadz::run(&frames, &fgeo, &cfg);
+    println!(
+        "[CFA-DZ] 累加 {} 带（{br} 行/带，pad {pad}）  {:.1}s  剔除率 0.000%（phase 模式不做排异，Python 同）",
+        out.bands,
+        t.elapsed().as_secs_f32()
+    );
+
+    // ---- 写盘 -------------------------------------------------------------
+    let stem = out_stem(&a.tag, None);
+    let mode_text = format!(
+        "CFA Drizzle {s}×（pixfrac {pixfrac}，不解马赛克；逐平面排异 k={:.0}；A={} B={}）",
+        a.rej_k, a.a_exp, a.b_exp
+    );
+    let mut diag = PwsDiag {
+        a: Some(a.a_exp as f64),
+        b: Some(a.b_exp as f64),
+        rej_k: Some(a.rej_k as f64),
+        rej_gate: Some(1.0 / 3.0),
+        scale_out: Some(s as f64),
+        rej_rate: Some(0.0),
+        star_count: Some(stars.len() as i64),
+        fwhm_frame_median: Some(fmed as f64),
+        fwhm_output: None,
+        neff_median: None,
+        sigma_frame_median: Some(sig_med as f64 * s as f64),
+        sigma_sky: None,
+    };
+    let neff_ok: Vec<f32> = out.covs[1].d.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    if !neff_ok.is_empty() {
+        diag.neff_median = Some(median_of(&neff_ok) as f64);
+    }
+    for (ch, im) in "RGB".chars().zip(out.planes.iter()) {
+        let path = a.out.join(format!("{stem}_{ch}.xisf"));
+        let mut keywords = aggregate_fits_keywords(&metas, &expts);
+        keywords.retain(|k| !matches!(k.name.as_str(), "TOTALEXP" | "NCOMBINE" | "STACKMODE"));
+        let mut properties = aggregate_properties(&metas);
+        properties.extend(pws_properties(&diag));
+        let meta = OutMeta {
+            total_exp: expts.iter().sum(),
+            ncombine: n as u32,
+            stack_mode: mode_text.clone(),
+            keywords,
+            properties,
+        };
+        write_xisf(&path, im, &meta)?;
+        let (lo, hi) = im
+            .d
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        println!("[CFA-DZ] 输出 {}  {pw}×{phh}  值域 {lo:.4e}~{hi:.4e}", path.display());
+        // 逐通道附带产物（与逐通道路径同名同格式）
+        let cov = &out.covs["RGB".find(ch).unwrap()];
+        let (q, qh, qw) = dwt_rs::cropcover::q4_mean(&cov.d, phh, pw);
+        if qh > 0 {
+            write_npy_f32(&a.out.join(format!("{stem}_{ch}_ncov_q4.npy")), &q, qh, qw)?;
+            // cfadz 的 Σcnt 本身就是「有效帧数 × 0.25」的加权和，与逐通道路径的 N_eff 同义
+            write_npy_f32(&a.out.join(format!("{stem}_{ch}_neff_q4.npy")), &q, qh, qw)?;
+        }
+        match dwt_rs::cropcover::q4_mean(&r_out.d, phh, pw) {
+            (q, qh, qw) if qh > 0 => {
+                write_npy_f32(&a.out.join(format!("{stem}_{ch}_R_q4.npy")), &q, qh, qw)?;
+            }
+            _ => {}
+        }
+        // 调试口径（DWT_CFADZ_PREMUL=1）：桶均值、不除 Σcnt 的平面，用来和逐通道路径
+        // 做「同一量纲」的 FWHM / 噪声对照（成品平面被 Python 的 1/Σcnt 放大了）
+        if let Some(pm) = &out.premul {
+            let p = a.out.join(format!("{stem}_{ch}_premul.xisf"));
+            let mut keywords = aggregate_fits_keywords(&metas, &expts);
+            keywords.retain(|k| !matches!(k.name.as_str(), "TOTALEXP" | "NCOMBINE" | "STACKMODE"));
+            let meta = OutMeta {
+                total_exp: expts.iter().sum(),
+                ncombine: n as u32,
+                stack_mode: mode_text.clone(),
+                keywords,
+                properties: aggregate_properties(&metas),
+            };
+            write_xisf(&p, &pm["RGB".find(ch).unwrap()], &meta)?;
+            println!("[CFA-DZ] 调试输出（不除 Σcnt）{}", p.display());
+        }
+        let mut txt = String::from("# idx fwhm_px C_sharp sigma S_snr\n");
+        for i in 0..n {
+            txt.push_str(&format!(
+                "{} {} {} {} {}\n",
+                i,
+                py_g6(fw[i] as f64),
+                py_g6(c[i] as f64),
+                py_g6(sigmas[i] as f64 * s as f64),
+                py_g6(sn[i] as f64)
+            ));
+        }
+        std::fs::write(a.out.join(format!("{stem}_{ch}_weights.txt")), txt)
+            .map_err(|e| format!("write weights: {e}"))?;
+    }
+
+    // ---- RGB 合成（Python `pws._merge_cfa_rgb`）---------------------------
+    let covs: Vec<Vec<f32>> = out.covs.iter().map(|c| c.d.clone()).collect();
+    let cov_slices = [covs[0].as_slice(), covs[1].as_slice(), covs[2].as_slice()];
+    let mut log = |m: &str| println!("{m}");
+    let arr: [Img; 3] = [out.planes[0].clone(), out.planes[1].clone(), out.planes[2].clone()];
+    let (mut rgb, stats) = cfa::merge_rgb(&arr, Some(cov_slices), &a.rgb_balance, &mut log)?;
+    let filled = cfa::fill_small_nan(&mut rgb, 64);
+    if filled > 0 {
+        println!("[CFA-DZ] 补洞：{filled} 个孤立无样本像素用邻域均值填充");
+    }
+    let rgbpath = a.out.join(format!("{stem}_RGB.xisf"));
+    write_xisf_rgb(&rgbpath, &rgb)?;
+    let nan_px = (0..pw * phh)
+        .filter(|&i| rgb.iter().any(|p| !p.d[i].is_finite()))
+        .count();
+    println!(
+        "[CFA-DZ] 合成彩色 {}  {pw}×{phh}×3  NaN {:.4}% 像素（{nan_px} 个）  高光 {} 像素",
+        rgbpath.display(),
+        100.0 * nan_px as f64 / (pw * phh) as f64,
+        stats.hot_pixels
+    );
+
+    // 成品 G 平面自量 FWHM（Python 在成品上重测，量不出就是 NaN）
+    let mut g_out = out.planes[1].clone();
+    for v in &mut g_out.d {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    let probe = build_star_table(&g_out, 120, 26, 25.0);
+    let fwhm_out = if probe.is_empty() {
+        f32::NAN
+    } else {
+        measure_fwhm_search(&g_out, &probe, 16, a.fwhm_search)
+    };
+    println!(
+        "[CFA-DZ] 成品星点 FWHM {:.2}px（图上 {:.2}px @×{s}）  单帧中位 {fmed:.2}px  用时 {:.1}s",
+        fwhm_out,
+        fwhm_out * s as f32,
+        t_all.elapsed().as_secs_f32()
+    );
+    Ok(())
 }
 
 fn run_pipeline(    a: &Args,

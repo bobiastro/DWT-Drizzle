@@ -6,10 +6,11 @@
 
 /// Single source of truth for the release string: `dwt-rs --version`, the GUI
 /// about page and the GUI window title all read this constant.
-pub const VERSION: &str = "2.7.127-D";
+pub const VERSION: &str = "2.7.128-D";
 
 pub mod bggrad;
 pub mod cfa;
+pub mod cfadz;
 pub mod cropcover;
 pub mod detect;
 pub mod drizzle;

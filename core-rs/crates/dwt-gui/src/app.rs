@@ -1115,8 +1115,13 @@ impl DrizzleApp {
                     theme::text_row(ui, "R 场下限", &mut self.params.r_floor, "0..0.95，默认 0");
                     theme::text_row(ui, "信噪比裁剪", &mut self.params.snr_clip, "S 权重限幅 K，默认 3；0 = 关");
                     theme::text_row(ui, "裁切中心", &mut self.params.center, "cy,cx 或 cy×cx；空 = 自动找目标");
-                    theme::check_row(ui, "彩机 drizzle", &mut self.params.cfa_drizzle, "彩机按通道做 drizzle");
-                    theme::text_row(ui, "彩机 drizzle 倍率", &mut self.params.cfa_drizzle_scale, "1..4，默认 2");
+                    theme::check_row(
+                        ui,
+                        "CFA 单遍 drizzle",
+                        &mut self.params.cfa_drizzle,
+                        "彩机一次遍历：按相位投 R/G/B 三平面，配准/权重/排异只算一遍（需 CFA 模式非 off）",
+                    );
+                    theme::text_row(ui, "CFA 单遍倍率", &mut self.params.cfa_drizzle_scale, "1..4，默认 2；pixfrac 固定 1");
                     theme::check_row(ui, "线性噪声", &mut self.params.ln, "按线性噪声模型归一");
                     theme::check_row(ui, "裁切匹配缩放", &mut self.params.match_scale, "用裁切参考文件匹配缩放");
                     theme::text_row(ui, "通道 pick", &mut self.params.pick, "H / O / S / R / G / B；留空自动选最大组");
