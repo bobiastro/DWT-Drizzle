@@ -35,10 +35,13 @@ fn main() -> eframe::Result<()> {
         }
     }
     let title = format!("DWT · Drizzle {}", license::VERSION);
+    // 自证模式把窗口加高：常用页现在有 5 张卡片，940pt 会把 Drizzle 压到
+    // 折叠线以下，截图就「看不见」它了。普通运行仍是 1180×940。
+    let inner = if app::dump_mode() { [1180.0, 1280.0] } else { [1180.0, 940.0] };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(title.clone())
-            .with_inner_size([1180.0, 940.0])
+            .with_inner_size(inner)
             .with_min_inner_size([1000.0, 720.0]),
         ..Default::default()
     };

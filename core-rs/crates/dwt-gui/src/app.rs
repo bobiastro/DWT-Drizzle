@@ -128,6 +128,13 @@ pub fn set_dump_dir(dir: PathBuf) {
     let _ = DUMP_DIR.set(dir);
 }
 
+/// 是否处于 `--dump-pages` 自证模式。自证截图会把窗口调高，让常用页
+/// （素材 → 输出与几何 → 叠加参数 → Drizzle → 日志）整页入镜，
+/// 不再因为折叠线把 Drizzle 卡片截掉。
+pub fn dump_mode() -> bool {
+    DUMP_DIR.get().is_some()
+}
+
 struct DumpPages {
     dir: PathBuf,
     index: usize,
@@ -1143,6 +1150,56 @@ impl DrizzleApp {
             }
         });
 
+        theme::card(ui, "叠加参数", |ui| {
+            ui.columns(4, |cols| {
+                let fields: [(&str, &str, &mut String); 4] = [
+                    ("清晰度 A", "彩机建议 6（等效帧数更高、噪声低）；黑白建议 20（更锐）；14 折中", &mut self.params.a),
+                    ("排异 κ", "3.5σ，越大越保守", &mut self.params.rej_k),
+                    ("星点数", "120，视场大可以加", &mut self.params.n_star),
+                    ("限帧", "只用前 N 帧；0 = 全部", &mut self.params.limit),
+                ];
+                for (i, (label, hint_text, value)) in fields.into_iter().enumerate() {
+                    cols[i].vertical(|ui| {
+                        theme::field_label(ui, label);
+                        ui.add_sized([84.0, 24.0], theme::line_edit(value));
+                        theme::hint(ui, hint_text);
+                    });
+                }
+            });
+        });
+
+        theme::card(ui, "Drizzle", |ui| {
+            ui.checkbox(
+                &mut self.params.drizzle,
+                "启用 drizzle 放大（取消 = 1× 网格，仍做配准）",
+            );
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                let c0 = &mut cols[0];
+                c0.horizontal(|ui| {
+                    ui.label("输出倍率");
+                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.scale));
+                    theme::hint(ui, "σ 1.2–2.5px 用 2.0；比 2.5 大用 1.5");
+                });
+                c0.horizontal(|ui| {
+                    ui.label("pixfrac");
+                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.pix));
+                    theme::hint(ui, "1.0 最稳；确认有亚像素抖动才降到 0.7–0.8");
+                });
+                let c1 = &mut cols[1];
+                c1.horizontal(|ui| {
+                    ui.label("裁剪边长");
+                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.crop));
+                    theme::hint(ui, "0 = 整幅；例 500。");
+                });
+                c1.horizontal(|ui| {
+                    ui.label("R 场平滑");
+                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.r_blur));
+                    theme::hint(ui, "0=原式；8 让星云区也参与锐度加权");
+                });
+            });
+        });
+
         let mut clear = false;
         theme::card(ui, "日志", |ui| {
             ui.horizontal(|ui| {
@@ -1218,56 +1275,6 @@ impl DrizzleApp {
             self.log_follow = true;
             self.push("[界面] 日志已清屏。", LogKind::Dim);
         }
-
-        theme::card(ui, "叠加参数", |ui| {
-            ui.columns(4, |cols| {
-                let fields: [(&str, &str, &mut String); 4] = [
-                    ("清晰度 A", "彩机建议 6（等效帧数更高、噪声低）；黑白建议 20（更锐）；14 折中", &mut self.params.a),
-                    ("排异 κ", "3.5σ，越大越保守", &mut self.params.rej_k),
-                    ("星点数", "120，视场大可以加", &mut self.params.n_star),
-                    ("限帧", "只用前 N 帧；0 = 全部", &mut self.params.limit),
-                ];
-                for (i, (label, hint_text, value)) in fields.into_iter().enumerate() {
-                    cols[i].vertical(|ui| {
-                        theme::field_label(ui, label);
-                        ui.add_sized([84.0, 24.0], theme::line_edit(value));
-                        theme::hint(ui, hint_text);
-                    });
-                }
-            });
-        });
-
-        theme::card(ui, "Drizzle", |ui| {
-            ui.checkbox(
-                &mut self.params.drizzle,
-                "启用 drizzle 放大（取消 = 1× 网格，仍做配准）",
-            );
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                let c0 = &mut cols[0];
-                c0.horizontal(|ui| {
-                    ui.label("输出倍率");
-                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.scale));
-                    theme::hint(ui, "σ 1.2–2.5px 用 2.0；比 2.5 大用 1.5");
-                });
-                c0.horizontal(|ui| {
-                    ui.label("pixfrac");
-                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.pix));
-                    theme::hint(ui, "1.0 最稳；确认有亚像素抖动才降到 0.7–0.8");
-                });
-                let c1 = &mut cols[1];
-                c1.horizontal(|ui| {
-                    ui.label("裁剪边长");
-                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.crop));
-                    theme::hint(ui, "0 = 整幅；例 500。");
-                });
-                c1.horizontal(|ui| {
-                    ui.label("R 场平滑");
-                    ui.add_sized([72.0, 24.0], theme::line_edit(&mut self.params.r_blur));
-                    theme::hint(ui, "0=原式；8 让星云区也参与锐度加权");
-                });
-            });
-        });
 
 
     }

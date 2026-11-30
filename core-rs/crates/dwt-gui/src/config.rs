@@ -596,9 +596,75 @@ mod tests {
         assert_eq!(c.gpu, "auto");
     }
 
+    /// 常用页 Drizzle 五个控件必须真的落到 `JobConfig`（不是只改界面）。
+    /// 2.7.134-D 把它们压到折叠线以下，界面上看不见；2.7.135-D 恢复到常用页。
+    #[test]
+    fn drizzle_controls_feed_job_config() {
+        let p = Params::default();
+        let c = p.job_config().unwrap();
+        assert!(c.drizzle);
+        assert_eq!(c.drizzle_scale, 2.0);
+        assert_eq!(c.drizzle_pix, 0.8);
+        assert_eq!(c.crop, 0);
+        assert_eq!(c.r_blur, 0.0);
+
+        let mut p = Params::default();
+        p.drizzle = false;
+        p.scale = "1.5".into();
+        p.pix = "1.0".into();
+        p.crop = "500".into();
+        p.r_blur = "8".into();
+        let c = p.job_config().unwrap();
+        assert!(!c.drizzle);
+        assert_eq!(c.drizzle_scale, 1.5);
+        assert_eq!(c.drizzle_pix, 1.0);
+        assert_eq!(c.crop, 500);
+        assert_eq!(c.r_blur, 8.0);
+    }
+
+    /// 端到端自证：常用页的 pixfrac 控件 → `JobConfig` → 后端真叠，
+    /// 两次不同 pixfrac 必须写出不同产物。带真素材才跑，平时自动跳过：
+    /// `DWT_GUI_E2E_DIR=G:/HFG1-3/master3/calibrated cargo test -p dwt-gui --release gui_controls_drive_real_stack -- --nocapture`
+    #[test]
+    fn gui_controls_drive_real_stack() {
+        let dir = std::env::var("DWT_GUI_E2E_DIR").unwrap_or_default();
+        if dir.trim().is_empty() {
+            eprintln!("跳过 gui_controls_drive_real_stack：未设 DWT_GUI_E2E_DIR");
+            return;
+        }
+        let run = |pix: &str| {
+            let mut p = Params::default();
+            p.photos = dir.clone();
+            p.out = std::env::temp_dir()
+                .join(format!("dwt-gui-e2e-pix{}", pix.replace('.', "")))
+                .display()
+                .to_string();
+            p.tag = format!("e2e{}", pix.replace('.', ""));
+            p.pick = "O".into();
+            p.limit = "4".into();
+            p.drizzle = true;
+            p.scale = "2".into();
+            p.pix = pix.into();
+            let cfg = p.job_config().unwrap();
+            assert_eq!(cfg.drizzle_pix, pix.parse::<f32>().unwrap());
+            assert_eq!(cfg.drizzle_scale, 2.0);
+            let res = dwt_backend::run_job(&cfg, |_| {}).expect("后端叠加失败");
+            let bytes = std::fs::read(&res.image_path).expect("读产物失败");
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&bytes, &mut h);
+            (std::hash::Hasher::finish(&h), res.reject_rate, bytes.len())
+        };
+        let a = run("0.8");
+        let b = run("1.0");
+        eprintln!("pixfrac 0.8 → hash {:016x}  排异 {:.4}%  {} B", a.0, a.1 * 100.0, a.2);
+        eprintln!("pixfrac 1.0 → hash {:016x}  排异 {:.4}%  {} B", b.0, b.1 * 100.0, b.2);
+        assert_ne!(a.0, b.0, "pixfrac 0.8 / 1.0 产物字节完全相同：控件没接到 drizzle 落点核");
+    }
+
     /// 面板上的控制项必须真的走到 `JobConfig`，不能只是存进 toml。
     #[test]
-    fn job_config_passes_wired_parameters_through() {        let mut p = Params::default();
+    fn job_config_passes_wired_parameters_through() {
+        let mut p = Params::default();
         p.snr_clip = "5".into();
         p.rej_z = false;
         p.rej_mode = "mad".into();
