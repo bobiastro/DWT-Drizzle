@@ -1011,7 +1011,7 @@ impl DrizzleApp {
             theme::path_row(ui, "帧缓存目录", &mut self.params.frames_dir, "可选：已归一化帧缓存目录（调参落盘用）", true);
             theme::check_row(ui, "保留帧缓存", &mut self.params.keep_frames, "调参时保留中间帧");
             theme::text_row(ui, "参考像帧数", &mut self.params.ref_k, "0 = 自动（取最锐的 8 帧）");
-            theme::path_row(ui, "几何目录", &mut self.params.xdrz, "WBPP 的 .xdrz 目录（跨夜旋转建议填）", true);
+            theme::path_row(ui, "几何目录", &mut self.params.xdrz, "WBPP 的 .xdrz 目录；留空 = 自动（素材目录或其上一级的 registered/、xdrz/、logs/）", true);
             theme::path_row(ui, "裁切参考", &mut self.params.match_path, "可选：裁切参考 XISF（头部与朝向照抄它）", false);
             ui.add_space(4.0);
             theme::unsupported_choice(

@@ -134,7 +134,7 @@ impl Default for Params {
             env_p: "1.0".into(),
             r_win: "0".into(),
             r_k: "3.0".into(),
-            fwhm_search: "0".into(),
+            fwhm_search: "32".into(),
             star_grow_pct: "100".into(),
             r_floor: "0".into(),
             c_star: "64".into(),
@@ -417,7 +417,7 @@ impl Params {
         c.center = self.center.clone();
         c.b = f32v(&self.b, "S 指数 B")?;
         c.flux_pow = f32v(&self.flux_pow, "吞吐权重")?;
-        c.fwhm_search = usizev(&self.fwhm_search, 0);
+        c.fwhm_search = usizev(&self.fwhm_search, 32);
         c.gpu = self.gpu.clone();
         c.frame = self.frame.clone();
         c.crop_cover = f32v(&self.crop_cover, "自动裁边")?;
@@ -539,8 +539,8 @@ mod tests {
         assert_eq!(c.n_star, 120);
         assert!(c.drizzle);
         assert_eq!(c.r_mode, "max");
-        // 与 Python 对齐的默认值（这几个以前是 off/8）
-        assert_eq!(c.fwhm_search, 0);
+        // 与 CLI 对齐的默认值（GUI 空框以前是 0，读数偏小、拖线阈值被放大）
+        assert_eq!(c.fwhm_search, 32);
         assert_eq!(c.cfa_raw, "auto");
         assert_eq!(c.gpu, "auto");
     }

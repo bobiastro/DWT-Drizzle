@@ -317,6 +317,59 @@ fn walk_xdrz(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Does `dir` (or a child two levels down) hold any `.xdrz`?
+fn dir_has_xdrz(dir: &Path, depth: usize) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth > 0 && dir_has_xdrz(&p, depth - 1) {
+                return true;
+            }
+        } else if p.extension().map(|x| x.eq_ignore_ascii_case("xdrz")).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the geometry directory that belongs to a set of frames.
+///
+/// PI writes one `.xdrz` per registered sub, either next to the subs or into a
+/// `registered/` sibling of the calibrated directory.  The Python pipeline
+/// picked them up automatically; the Rust rewrite only honoured an explicit
+/// `--xdrz` / GUI "几何目录", so a user who never filled that box silently lost
+/// the WBPP geometry.  Search order: the frames' own directory, its `logs/`,
+/// `xdrz/` and `registered/` children, then the same names beside the parent
+/// (`.../calibrated` is normally paired with `.../registered`).
+pub fn find_xdrz_dir(photos: &Path) -> Option<PathBuf> {
+    // (目录, 递归深度)。只按 WBPP / PI 的实际摆放去探，**不**递归扫父目录本身
+    // ——素材常常放在 `H:\Temp\...` 这类杂物堆里，父目录递归会撞上无关的 `.xdrz`。
+    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
+    let mut push = |p: PathBuf, d: usize| {
+        if !roots.iter().any(|(q, _)| *q == p) {
+            roots.push((p, d));
+        }
+    };
+    // 帧旁边 / 素材目录自己的子目录
+    push(photos.to_path_buf(), 0);
+    push(photos.join("xdrz"), 1);
+    push(photos.join("logs"), 1);
+    push(photos.join("registered"), 2); // registered/<filter>/*.xdrz
+    push(photos.join("registered").join("logs"), 1);
+    // 上一级：`.../calibrated` 通常配 `.../registered`
+    if let Some(parent) = photos.parent() {
+        push(parent.join("registered"), 2);
+        push(parent.join("registered").join("logs"), 1);
+        push(parent.join("xdrz"), 1);
+        push(parent.join("logs"), 1);
+    }
+    roots
+        .into_iter()
+        .find(|(r, d)| dir_has_xdrz(r, *d))
+        .map(|(r, _)| r)
+}
+
 /// Python `load_xdrz_dir`: recursive, one entry per source stem (newest mtime).
 pub fn load_xdrz(path: &Path) -> Result<(Vec<XdrzEntry>, usize), String> {
     let mut files = Vec::new();

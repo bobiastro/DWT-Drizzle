@@ -600,7 +600,23 @@ pub fn run_job_with_progress(
         // ---- 配准缓存 / WBPP 几何：都能免掉逐帧求解 --------------------------
         // 键与 CLI 同构（`crates/dwt-rs/src/main.rs`:1602-1625）：帧清单 + 会影响
         // 几何的整数/文本参数。`c_star`、`sharp_tiles` 只改权重不改几何，故意不进键。
-        let cache_on = dwt_rs::feat::cache_enabled(cfg.cache);
+        // 几何目录：显式填了就用它；留空时按素材目录自动发现（GUI「几何目录」
+        // 留空 = 自动，Python 版就是这种行为）。`DWT_XDRZ_AUTO=0` 可关掉。
+        let xdrz_auto_on = std::env::var("DWT_XDRZ_AUTO").map(|v| v != "0").unwrap_or(true);
+        let mut xdrz_dir: Option<std::path::PathBuf> = None;
+        let mut xdrz_auto = false;
+        if !cfg.xdrz.trim().is_empty() {
+            xdrz_dir = Some(std::path::PathBuf::from(cfg.xdrz.trim()));
+        } else if xdrz_auto_on {
+            if let Some(d) = dwt_rs::feat::find_xdrz_dir(std::path::Path::new(&cfg.photos)) {
+                log(&format!("[几何] 自动加载 {}", d.display()));
+                xdrz_dir = Some(d);
+                xdrz_auto = true;
+            }
+        }
+        // 走 `.xdrz` 时不查也不写缓存：那些变换不属于本实现的求解器，缓存键里
+        // 也没有它，命中旧记录会把上一次的几何当成这次的（CLI `main.rs`:2237 同款）。
+        let cache_on = dwt_rs::feat::cache_enabled(cfg.cache) && xdrz_dir.is_none();
         let cache_root = dwt_rs::feat::cache_root(Some(cfg.cache_dir.trim()));
         let cache_key = dwt_rs::feat::frames_key(
             &selected,
@@ -657,61 +673,99 @@ pub fn run_job_with_progress(
         if !cache_note.is_empty() {
             log(&cache_note);
         }
-        if !anchored_by_ext && !cfg.xdrz.trim().is_empty() {
-            // WBPP `.xdrz`：直接拿 PI 的相似变换当初值，再逐帧用本帧星点精修
-            //（与 CLI `crates/dwt-rs/src/main.rs`:1650-1698 同一套符号约定）。
-            let dirp = Path::new(cfg.xdrz.trim());
-            let (table, bad) = dwt_rs::feat::xdrz_for(&selected, dirp)?;
-            let n_ok = table.iter().filter(|e| e.is_some()).count();
-            log(&format!(
-                "[几何] 读入 {n_ok} 份 WBPP .xdrz（{}）{}",
-                dirp.display(),
-                if bad > 0 { format!("，{bad} 份无法解析已跳过") } else { String::new() }
-            ));
-            let ep = table
-                .get(probe)
-                .and_then(|e| e.as_ref())
-                .ok_or_else(|| format!("探针帧 #{probe} 在 .xdrz 里没有对应条目"))?;
-            // Python `dx = -ux`：drizzle 的平移是矩阵平移的负值。
-            let sp = Sim { ux: -ep.ux, uy: -ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
-            let pc = register::centroids(&frames[probe], &stars, 8);
-            let mut refined = 0usize;
-            let mut direct = 0usize;
-            for (k, &oi) in src_idx.iter().enumerate() {
-                match table.get(oi).and_then(|e| e.as_ref()) {
-                    Some(e) => {
-                        if k == probe {
-                            sims[k] = Sim::identity();
-                            continue;
-                        }
-                        let si = Sim {
-                            ux: -e.ux,
-                            uy: -e.uy,
-                            theta: e.theta,
-                            k: e.k,
-                            rms: 0.0,
-                            n: 0,
-                        };
-                        let guess = si.inverse().compose(&sp);
-                        match dwt_rs::feat::refine_sim(&frames[k], &pc, &guess) {
-                            Some(r) => {
-                                sims[k] = r;
-                                refined += 1;
-                            }
-                            None => {
-                                sims[k] = guess;
-                                direct += 1;
-                            }
-                        }
-                    }
-                    None => dropped.push((k, ".xdrz 里没有对应帧".to_string())),
+        if !anchored_by_ext && xdrz_dir.is_some() {
+            // WBPP `.xdrz`：直接拿 PI 的相似变换当初值，再逐帧用本帧星点精修。
+            //
+            // 符号/方向约定（与 CLI `crates/dwt-rs/src/main.rs`:1650-1698 同一套）：
+            // PI 写的是 `src = M · ref`，故 `Mi = inv(M)` 是 `ref -> src`，也即
+            // 参考帧像素 -> 本帧像素。`Sim` 的约定是 `q = k·R(θ)·p + u`
+            // （`drizzle.rs:567`：`cx = plan.s*(k*(ct*x - st*y) + d.ux) + plan.ox`），
+            // 所以帧 -> 画布就是 `Mp⁻¹ · Mi_i`，`guess`（探针 -> 帧）是它的逆。
+            // 旧代码把 u 取负再 `si.inverse().compose(&sp)`，等于把「帧->参考」
+            // 当成「参考->帧」用：393 帧里 335 帧直接用初值时中位偏 86.8px，
+            // 画布覆盖塌缩成 1939×237 的细条。
+            let dirp = xdrz_dir.as_deref().expect("xdrz_dir checked");
+            let table_res = dwt_rs::feat::xdrz_for(&selected, dirp);
+            let (table, bad) = match table_res {
+                Ok(v) => v,
+                Err(e) if xdrz_auto => {
+                    log(&format!("[几何] 自动加载的 .xdrz 不可用（{e}），改用星点配准"));
+                    (Vec::new(), 0)
                 }
+                Err(e) => return Err(e),
+            };
+            let mut n_ok = table.iter().filter(|e| e.is_some()).count();
+            // 自动发现只能"猜"目录：素材目录里要是只剩一两份零散的 .xdrz（例如某个
+            // 子夜只登记过几帧），照用会把其它几百帧全排除掉。覆盖率不到一半就当
+            // 没找到，回退星点配准。
+            let thin = xdrz_auto && n_ok * 2 < selected.len();
+            if thin {
+                log(&format!(
+                    "[几何] 自动加载的 .xdrz 只覆盖 {n_ok}/{} 帧，改用星点配准",
+                    selected.len()
+                ));
+                n_ok = 0;
             }
-            log(&format!(
-                "[几何] 几何初值来自 .xdrz（逐帧精修 {refined} 帧，直接用初值 {direct} 帧，排除 {} 帧）",
-                dropped.len()
-            ));
-            anchored_by_ext = true;
+            if n_ok == 0 {
+                if !thin {
+                    log("[几何] .xdrz 里没有可用的帧，改用星点配准");
+                }
+            } else {
+                log(&format!(
+                    "[几何] 读入 {n_ok} 份 WBPP .xdrz（{}）{}",
+                    dirp.display(),
+                    if bad > 0 { format!("，{bad} 份无法解析已跳过") } else { String::new() }
+                ));
+            }
+            let ep = table.get(probe).and_then(|e| e.as_ref());
+            if n_ok == 0 {
+                if !xdrz_auto {
+                    return Err(".xdrz 里没有可用的帧".into());
+                }
+            } else if ep.is_none() {
+                if xdrz_auto {
+                    log(&format!("[几何] 探针帧 #{probe} 在 .xdrz 里没有对应条目，改用星点配准"));
+                } else {
+                    return Err(format!("探针帧 #{probe} 在 .xdrz 里没有对应条目"));
+                }
+            } else {
+                let ep = ep.expect("checked");
+                let sp = Sim { ux: ep.ux, uy: ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
+                let pc = register::centroids(&frames[probe], &stars, 8);
+                let mut refined = 0usize;
+                let mut direct = 0usize;
+                for (k, &oi) in src_idx.iter().enumerate() {
+                    match table.get(oi).and_then(|e| e.as_ref()) {
+                        Some(e) => {
+                            if k == probe {
+                                sims[k] = Sim::identity();
+                                continue;
+                            }
+                            let si =
+                                Sim { ux: e.ux, uy: e.uy, theta: e.theta, k: e.k, rms: 0.0, n: 0 };
+                            // 帧 -> 探针（drizzle 直接吃这个），再取逆当初值。
+                            let to_canvas = sp.inverse().compose(&si);
+                            let guess = to_canvas.inverse();
+                            match dwt_rs::feat::refine_sim(&frames[k], &pc, &guess) {
+                                Some(r) => {
+                                    sims[k] = r;
+                                    refined += 1;
+                                }
+                                None => {
+                                    sims[k] = to_canvas;
+                                    direct += 1;
+                                }
+                            }
+                        }
+                        None => dropped.push((k, ".xdrz 里没有对应帧".to_string())),
+                    }
+                }
+                log(&format!(
+                    "[几何] 几何初值来自 .xdrz（逐帧精修 {refined} 帧，直接用初值 {direct} 帧，排除 {} 帧）",
+                    dropped.len()
+                ));
+                anchored_by_ext = true;
+            }
         }
         let refc = register::centroids(&frames[probe], &stars, 8);
         let mut solved = 0usize;

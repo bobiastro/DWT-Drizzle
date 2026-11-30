@@ -2226,6 +2226,59 @@ fn run_pipeline(    a: &Args,
     let mut anchored: Vec<bool> = vec![true; frames.len()];
     let mut canvas_anchored = false;
 
+    // ---- geometry auto-discovery (Python `core/xdrz.py`) -------------------
+    // 「几何目录」留空 = 自动：素材目录（或它上一级，例如 `calibrated` 旁边的
+    // `registered`）里有 WBPP 的 `.xdrz` 就自动启用。GUI 的空框同义。
+    // `DWT_XDRZ_AUTO=0` 可关掉。
+    let xdrz_auto: Option<String> = if a.xdrz.is_some() {
+        None
+    } else if std::env::var("DWT_XDRZ_AUTO").map(|v| v != "0").unwrap_or(true) {
+        fpaths
+            .first()
+            .and_then(|f0| {
+                let d0 = std::path::Path::new(f0).parent()?;
+                dwt_rs::feat::find_xdrz_dir(d0)
+                    .or_else(|| d0.parent().and_then(|g| dwt_rs::feat::find_xdrz_dir(g)))
+            })
+            .map(|p| {
+                println!("[几何] 自动加载 {}", p.display());
+                p.to_string_lossy().into_owned()
+            })
+    } else {
+        None
+    };
+    let xdrz_arg: Option<String> = a.xdrz.clone().or(xdrz_auto);
+    // 自动发现的目录可能只覆盖少数帧（素材目录里零散几份 `.xdrz`）：覆盖率不到
+    // 一半就当没找到，回退星点配准——否则那几百个没配对的帧会被整批排除。
+    let xdrz_arg: Option<String> = match xdrz_arg {
+        Some(p) if a.xdrz.is_none() => match dwt_rs::feat::xdrz_for(&fpaths, std::path::Path::new(&p)) {
+            Ok((t, _)) => {
+                let n = t.iter().filter(|e| e.is_some()).count();
+                let probe_ok = t.get(probe).map(|e| e.is_some()).unwrap_or(false);
+                if n == 0 || !probe_ok {
+                    println!("[几何] 自动加载的 .xdrz 里没有可用条目，改用星点配准");
+                    None
+                } else if n * 2 < fpaths.len() {
+                    println!(
+                        "[几何] 自动加载的 .xdrz 只覆盖 {n}/{} 帧，改用星点配准",
+                        fpaths.len()
+                    );
+                    None
+                } else {
+                    Some(p)
+                }
+            }
+            // 自动发现只是"猜"目录（素材可能躺在 `H:\Temp` 这类杂物堆里），
+            // 读不出来/对不上帧名时退回星点配准，不中断整次叠加；显式 --xdrz
+            // 仍按错误处理，用户得知道参数给错了。
+            Err(e) => {
+                println!("[几何] 自动加载的 .xdrz 不可用（{e}），改用星点配准");
+                None
+            }
+        },
+        other => other,
+    };
+
     // ---- alignment cache (Python core/cache.py) ----------------------------
     // Keyed on the frame signatures plus every option that changes the solve;
     // the second run skips the star-to-star registration entirely.
@@ -2234,7 +2287,7 @@ fn run_pipeline(    a: &Args,
         && register
         && share.is_none()
         && a.geom.is_none()
-        && a.xdrz.is_none();
+        && xdrz_arg.is_none();
     let cache_key = if cache_on {
         let extra = vec![
             ("crop".to_string(), a.crop.to_string()),
@@ -2271,7 +2324,7 @@ fn run_pipeline(    a: &Args,
         // `--canvas-from` without `--geom`: solve each frame against the reference
         // product itself, so the transforms are already expressed on the output
         // grid and no bbox rebase is needed.
-        if let Some(xp) = a.xdrz.as_deref() {
+        if let Some(xp) = xdrz_arg.as_deref() {
             // WBPP `.xdrz`: the PI alignment matrix gives a per-frame geometry.
             // Python refines each frame against its own stars; the guess is
             // projected through the probe frame so every transform lands on the
@@ -2286,29 +2339,35 @@ fn run_pipeline(    a: &Args,
                 .get(probe)
                 .and_then(|e| e.clone())
                 .ok_or_else(|| format!("探针帧 #{} 在 .xdrz 里没有对应条目", probe))?;
-            // Python `dx = -ux`: the drizzle translation is the *negative* of
-            // the matrix translation, and `Sim.ux` is that drizzle `dx`.
-            let sp = Sim { ux: -ep.ux, uy: -ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
+            // PI writes `src = M · ref`, so `Mi = inv(M)` maps reference pixels to
+            // frame pixels and *is* the `Sim` this code passes to drizzle
+            // (`q = k·R(θ)·p + u`, `drizzle.rs`: `cx = s*(k*(ct*x - st*y) + ux) + ox`).
+            // Frame -> probe is therefore `Mp⁻¹ · Mi_i`; the previous code used
+            // `-u` and `si⁻¹∘sp`, i.e. the opposite order, which put 335 of 393
+            // frames tens to thousands of pixels off.
+            let sp = Sim { ux: ep.ux, uy: ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
             let pc = dwt_rs::register::centroids(&frames[probe], &stars, 8);
             let mut refined = 0usize;
             let mut direct = 0usize;
             for i in 0..frames.len() {
                 match table.get(i).and_then(|e| e.clone()) {
                     Some(e) => {
-                        let si = Sim { ux: -e.ux, uy: -e.uy, theta: e.theta, k: e.k, rms: 0.0, n: 0 };
-                        // probe -> frame: frame = si^-1(sp(probe)).
-                        let guess = si.inverse().compose(&sp);
                         if i == probe {
                             sims[i] = Sim::identity();
                             continue;
                         }
+                        let si = Sim { ux: e.ux, uy: e.uy, theta: e.theta, k: e.k, rms: 0.0, n: 0 };
+                        // frame -> probe, straight into drizzle; its inverse is the
+                        // initial guess that projects probe stars onto this frame.
+                        let to_canvas = sp.inverse().compose(&si);
+                        let guess = to_canvas.inverse();
                         match dwt_rs::feat::refine_sim(&frames[i], &pc, &guess) {
                             Some(r) => {
                                 sims[i] = r;
                                 refined += 1;
                             }
                             None => {
-                                sims[i] = guess;
+                                sims[i] = to_canvas;
                                 direct += 1;
                             }
                         }
