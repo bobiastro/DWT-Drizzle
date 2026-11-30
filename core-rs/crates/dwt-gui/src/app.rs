@@ -1008,6 +1008,16 @@ impl DrizzleApp {
                 ui.add_sized([76.0, 24.0], Label::new("成品名"));
                 ui.add_sized([260.0, 24.0], theme::line_edit(&mut self.params.tag));
                 theme::hint(ui, "   产物：PWS_<成品名>_<滤镜>.xisf（另附 R 场 / N_eff / 权重表）");
+                ui.add_space(4.0);
+                // 内存预算：0/留空 = 自动。后端会按可用内存决定分带行数、排异
+                // 走整幅还是分带、并发帧组数、以及帧驻留还是落盘，启动日志里会
+                // 打一行 `[内存] 可用 … → 预算 …`。
+                theme::text_row(
+                    ui,
+                    "内存预算 MB",
+                    &mut self.params.mem_budget,
+                    "0 = 自动；低配机器可填 1500 等值强制走流式路径",
+                );
             });
             ui.add_space(4.0);
             theme::hint(

@@ -625,6 +625,12 @@ pub fn canvas_reject(
 /// With the nominal k (=3.5) the block scale still rejects only ~0.14%; the
 /// production Python run passes `--rej-mode esd --rej-k 3.5`, i.e. kclip 1.75,
 /// and `expected_rate(1.75) = 10.7%` against the `9.862%` it logs.
+/// `n` 帧下 kclip 之外的理论离群样本数（`canvas_reject` 的 Pass2 判据用它）。
+/// 与 `canvas_reject` 内部的表达式逐字相同。
+pub fn expected_outliers(n: usize, kclip: f32) -> f32 {
+    n as f32 * erfc(kclip / std::f32::consts::SQRT_2)
+}
+
 pub fn expected_rate(kclip: f32) -> f32 {
     erfc(kclip * WINSOR_CAL / std::f32::consts::SQRT_2)
 }
@@ -915,5 +921,464 @@ mod tests {
         };
         let rate = canvas_reject(&frames, &mut wts, &sims, plan, &rule, 3);
         assert!(rate.is_finite(), "reject rate must stay finite, got {rate}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 流式变体：把上面三段（winsor 尺度 / 画布排异）的「全帧栈驻留」换成
+// 「按帧回调读盘」。
+//
+// 全部保持原来的**帧区间分块**与**块合并顺序**：winsor 的 f64 Σx/Σx² 只在
+// 块内累加、最后按块序相加，canvas pass1 的 ncov/nbad 是整数计数（加法可交换）。
+// 因此结果与整栈驻留的版本逐位相同，只是任意时刻内存里只有一两帧。
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 帧加载回调：`load(i)` 返回第 `i` 帧（已做天光平移）。
+pub type FrameLoad<'a> = &'a (dyn Fn(usize) -> Img + Sync);
+
+/// 流式变体里累计被丢弃的样本数（供调用方读 `[排异]` 比例）。
+pub static DROPPED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// 流式变体里累计参与判定的样本数。
+pub static TOTAL_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// winsor 步 1：`::WINSOR_ST` 交点网格上的跨帧 Σx/Σx²/计数 + 覆盖位图。
+pub fn winsor_stream_sigma(
+    n: usize,
+    load: FrameLoad,
+    wload: FrameLoad,
+    sims: &[Sim],
+    plan: Plan,
+) -> (Vec<f32>, Vec<u8>) {
+    let (ow, oh) = (plan.w, plan.h);
+    let npx = ow * oh;
+    let ntw = ow.div_ceil(WINSOR_ST);
+    let nth = oh.div_ceil(WINSOR_ST);
+    let ntap = ntw * nth;
+    let nbyte = npx.div_ceil(8);
+    let nchunk = n.div_ceil(64).clamp(1, rayon::current_num_threads().max(1)).min(8);
+    let per = n.div_ceil(nchunk).max(1);
+    let parts: Vec<(Vec<f64>, Vec<f64>, Vec<u32>, Vec<u8>)> = (0..nchunk)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per;
+            let i1 = ((c + 1) * per).min(n);
+            let mut sum = vec![0f64; ntap];
+            let mut sq = vec![0f64; ntap];
+            let mut cnt = vec![0u32; ntap];
+            let mut hit = vec![0u8; nbyte];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = load(i);
+                let wm = wload(i);
+                let w = f.w;
+                for y in 0..f.h {
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        let p = y * w + x;
+                        let v = f.d[p];
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        if !(wm.d[p] > 0.0) || !v.is_finite() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        let (qy, qx) = (q / ow, q % ow);
+                        hit[q >> 3] |= 1u8 << (q & 7);
+                        if qy % WINSOR_ST != 0 || qx % WINSOR_ST != 0 {
+                            continue;
+                        }
+                        let t = (qy / WINSOR_ST) * ntw + qx / WINSOR_ST;
+                        let v = v as f64;
+                        sum[t] += v;
+                        sq[t] += v * v;
+                        cnt[t] += 1;
+                    }
+                }
+            }
+            (sum, sq, cnt, hit)
+        })
+        .collect();
+    let mut cnt = vec![0u32; ntap];
+    let mut sum = vec![0f64; ntap];
+    let mut sq = vec![0f64; ntap];
+    let mut hit = vec![0u8; nbyte];
+    for (ps, pss, pn, ph) in parts {
+        for t in 0..ntap {
+            cnt[t] += pn[t];
+            sum[t] += ps[t];
+            sq[t] += pss[t];
+        }
+        for b in 0..nbyte {
+            hit[b] |= ph[b];
+        }
+    }
+    let mut sigma = vec![0f32; npx];
+    for ty in 0..nth {
+        for tx in 0..ntw {
+            let t = ty * ntw + tx;
+            if cnt[t] >= 2 {
+                let nn = cnt[t] as f64;
+                let mean = sum[t] / nn;
+                let var = (sq[t] / nn - mean * mean).max(0.0);
+                sigma[ty * WINSOR_ST * ow + tx * WINSOR_ST] = var.sqrt() as f32;
+            }
+        }
+    }
+    (sigma, hit)
+}
+
+/// winsor 步 2：每个 `REJ_BLOCK` 块的中位 sigma × k。
+pub fn winsor_stream_lim(sigma: &[f32], plan: Plan, k_winsor: f32) -> Vec<f32> {
+    let (ow, oh) = (plan.w, plan.h);
+    let bw = ow.div_ceil(REJ_BLOCK);
+    let bh = oh.div_ceil(REJ_BLOCK);
+    let mut lim = vec![f32::INFINITY; bw * bh];
+    let mut buf: Vec<f32> =
+        Vec::with_capacity(REJ_BLOCK * REJ_BLOCK / (WINSOR_ST * WINSOR_ST) + 8);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let y0 = by * REJ_BLOCK;
+            let y1 = ((by + 1) * REJ_BLOCK).min(oh);
+            let x0 = bx * REJ_BLOCK;
+            let x1 = ((bx + 1) * REJ_BLOCK).min(ow);
+            buf.clear();
+            let mut iy = (y0 + WINSOR_ST - 1) / WINSOR_ST;
+            while iy * WINSOR_ST < y1 {
+                let row = iy * WINSOR_ST * ow;
+                let mut ix = (x0 + WINSOR_ST - 1) / WINSOR_ST;
+                while ix * WINSOR_ST < x1 {
+                    let v = sigma[row + ix * WINSOR_ST];
+                    if v > 0.0 {
+                        buf.push(v);
+                    }
+                    ix += 1;
+                }
+                iy += 1;
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            buf.sort_by(|a, b| a.total_cmp(b));
+            let nn = buf.len();
+            let med = if nn % 2 == 1 {
+                buf[nn / 2]
+            } else {
+                0.5 * (buf[nn / 2 - 1] + buf[nn / 2])
+            };
+            if med > 0.0 {
+                lim[by * bw + bx] = k_winsor * med;
+            }
+        }
+    }
+    lim
+}
+
+/// winsor 步 3：块均值 `Σ min(|dev|, lim)` 与计数。
+pub fn winsor_stream_scale(
+    n: usize,
+    load: FrameLoad,
+    wload: FrameLoad,
+    sims: &[Sim],
+    plan: Plan,
+    anchor: &Img,
+    lim: &[f32],
+) -> (Vec<f64>, Vec<u64>) {
+    let (ow, oh) = (plan.w, plan.h);
+    let bw = ow.div_ceil(REJ_BLOCK);
+    let bh = oh.div_ceil(REJ_BLOCK);
+    let nchunk = n.div_ceil(64).clamp(1, rayon::current_num_threads().max(1)).min(8);
+    let per = n.div_ceil(nchunk).max(1);
+    let bparts: Vec<(Vec<f64>, Vec<u64>)> = (0..nchunk)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per;
+            let i1 = ((c + 1) * per).min(n);
+            let mut bsum = vec![0f64; bw * bh];
+            let mut bcnt = vec![0u64; bw * bh];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = load(i);
+                let wm = wload(i);
+                let w = f.w;
+                for y in 0..f.h {
+                    if y % WINSOR_ST != 0 {
+                        continue;
+                    }
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        let p = y * w + x;
+                        let v = f.d[p];
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        if !(wm.d[p] > 0.0) || !v.is_finite() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        let (qy, qx) = (q / ow, q % ow);
+                        if qy % WINSOR_ST != 0 || qx % WINSOR_ST != 0 {
+                            continue;
+                        }
+                        let a = anchor.d[q];
+                        if !a.is_finite() {
+                            continue;
+                        }
+                        let d = (v - a).abs();
+                        if !d.is_finite() {
+                            continue;
+                        }
+                        let bi = (qy / REJ_BLOCK) * bw + qx / REJ_BLOCK;
+                        bsum[bi] += d.min(lim[bi]) as f64;
+                        bcnt[bi] += 1;
+                    }
+                }
+            }
+            (bsum, bcnt)
+        })
+        .collect();
+    let mut bsum = vec![0f64; bw * bh];
+    let mut bcnt = vec![0u64; bw * bh];
+    for (ps, pn) in bparts {
+        for b in 0..bw * bh {
+            bsum[b] += ps[b];
+            bcnt[b] += pn[b];
+        }
+    }
+    (bsum, bcnt)
+}
+
+/// winsor 步 4：把块尺度广播到覆盖像素。
+pub fn winsor_stream_finish(bsum: &[f64], bcnt: &[u64], hit: &[u8], plan: Plan) -> Img {
+    let (ow, oh) = (plan.w, plan.h);
+    let bw = ow.div_ceil(REJ_BLOCK);
+    let bh = oh.div_ceil(REJ_BLOCK);
+    let mut out = Img::new(ow, oh);
+    out.d.fill(f32::NAN);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let bi = by * bw + bx;
+            if bcnt[bi] == 0 {
+                continue;
+            }
+            let v = (WINSOR_SCALE as f64 * (bsum[bi] / bcnt[bi] as f64)) as f32;
+            if !(v.is_finite() && v > 0.0) {
+                continue;
+            }
+            let y1 = ((by + 1) * REJ_BLOCK).min(oh);
+            let x1 = ((bx + 1) * REJ_BLOCK).min(ow);
+            for y in by * REJ_BLOCK..y1 {
+                let row = y * ow;
+                for x in bx * REJ_BLOCK..x1 {
+                    if hit[(row + x) >> 3] & (1u8 << ((row + x) & 7)) != 0 {
+                        out.d[row + x] = v;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `detail_allowance` 的流式版（只抽样 `probes` 帧）。
+pub fn detail_allowance_stream(
+    n: usize,
+    load: FrameLoad,
+    sims: &[Sim],
+    plan: Plan,
+    rule: &CanvasRule,
+    probes: usize,
+) -> f32 {
+    let step = (n / probes.max(1)).max(1);
+    let sample: Vec<usize> = (0..n).step_by(step).take(probes.max(1)).collect();
+    let mut per_frame: Vec<f32> = sample
+        .par_iter()
+        .map(|&i| {
+            let sim = &sims[i];
+            let th = sim.theta.to_radians();
+            let (ct, st) = (th.cos(), th.sin());
+            let f = load(i);
+            let (lo, hi, nb) = (0.0f32, 8.0f32, 1024usize);
+            let mut hist = vec![0u32; nb + 1];
+            let mut tot = 0u32;
+            for y in 0..f.h {
+                let yc = y as f32 + 0.5;
+                for x in 0..f.w {
+                    let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                        continue;
+                    };
+                    let a = rule.anchor.d[q];
+                    if !a.is_finite() || rule.r.at(y, x, q) <= 0.5 {
+                        continue;
+                    }
+                    let sig = a - rule.sky;
+                    if sig <= 0.0 {
+                        continue;
+                    }
+                    let b = (f.d[y * f.w + x] - a).abs() / sig;
+                    if !b.is_finite() {
+                        continue;
+                    }
+                    tot += 1;
+                    let k = (((b - lo) / (hi - lo)) * nb as f32) as isize;
+                    hist[k.clamp(0, nb as isize) as usize] += 1;
+                }
+            }
+            if tot < 64 {
+                return f32::NAN;
+            }
+            let want = 0.99 * tot as f64;
+            let mut acc = 0f64;
+            for (b, c) in hist.iter().enumerate() {
+                acc += *c as f64;
+                if acc >= want {
+                    return lo + (hi - lo) * (b as f32 / nb as f32).min(1.0);
+                }
+            }
+            hi
+        })
+        .filter(|v| v.is_finite())
+        .collect();
+    if per_frame.is_empty() {
+        return 0.0;
+    }
+    per_frame.sort_by(|a, b| a.total_cmp(b));
+    per_frame[per_frame.len() / 2]
+}
+
+/// `canvas_reject` 的 pass 1：每个输出像素的样本数与「规则会掉的」样本数。
+pub fn canvas_pass1_stream(
+    n: usize,
+    load: FrameLoad,
+    wload: FrameLoad,
+    sims: &[Sim],
+    plan: Plan,
+    rule: &CanvasRule,
+    m: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let npx = plan.w * plan.h;
+    let nchunk_r = n.div_ceil(64).clamp(1, rayon::current_num_threads().max(1)).min(6);
+    let per_r = n.div_ceil(nchunk_r).max(1);
+    let rparts: Vec<(Vec<u16>, Vec<u16>)> = (0..nchunk_r)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per_r;
+            let i1 = ((c + 1) * per_r).min(n);
+            let mut ncov = vec![0u16; npx];
+            let mut nbad = vec![0u16; npx];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = load(i);
+                let wm = wload(i);
+                let w = f.w;
+                for y in 0..f.h {
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        let p = y * w + x;
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        if wm.d[p] <= 0.0 {
+                            continue;
+                        }
+                        ncov[q] = ncov[q].saturating_add(1);
+                        let t = thresh(rule, m, y, x, q);
+                        if t.is_finite() && (f.d[p] - rule.anchor.d[q]).abs() > t {
+                            nbad[q] = nbad[q].saturating_add(1);
+                        }
+                    }
+                }
+            }
+            (ncov, nbad)
+        })
+        .collect();
+    let mut ncov = vec![0u32; npx];
+    let mut nbad = vec![0u32; npx];
+    for (pc, pb) in rparts {
+        for q in 0..npx {
+            ncov[q] += pc[q] as u32;
+            nbad[q] += pb[q] as u32;
+        }
+    }
+    (ncov, nbad)
+}
+
+/// `canvas_reject` 的 pass 2，作用在单帧上（与叠加同遍调用）。
+///
+/// 判据与串行版逐字相同：同一个 `q`、同一个 `thresh`、同一个列门限，
+/// 只写 `wm` 自己的平面，所以并行/串行都无锁且等价。
+#[allow(clippy::too_many_arguments)]
+pub fn canvas_pass2_one(
+    f: &Img,
+    wm: &mut Img,
+    sim: &Sim,
+    plan: Plan,
+    rule: &CanvasRule,
+    m: f32,
+    ncov: &[u32],
+    nbad: &[u32],
+    expected: f32,
+) -> (u64, u64) {
+    let mut dropped = 0u64;
+    let mut total = 0u64;
+    let th = sim.theta.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
+    let w = f.w;
+    for y in 0..f.h {
+        let yc = y as f32 + 0.5;
+        for x in 0..w {
+            let p = y * w + x;
+            if p >= wm.d.len() {
+                continue;
+            }
+            let wt = wm.d[p];
+            if wt <= 0.0 {
+                continue;
+            }
+            total += 1;
+            let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                continue;
+            };
+            let t = thresh(rule, m, y, x, q);
+            if !t.is_finite() || (f.d[p] - rule.anchor.d[q]).abs() <= t {
+                continue;
+            }
+            let nb = nbad[q] as f32;
+            let nc = ncov[q] as f32;
+            let gate_ok = nb - expected <= (rule.gate * nc as f32).max(1.0);
+            if gate_ok && nb < nc {
+                wm.d[p] = 0.0;
+                dropped += 1;
+            }
+        }
+    }
+    DROPPED_SAMPLES.fetch_add(dropped, Ordering::Relaxed);
+    TOTAL_SAMPLES.fetch_add(total, Ordering::Relaxed);
+    (dropped, total)
+}
+
+/// 读走累计的排异比例（`0.0` 表示没有样本）。
+pub fn take_reject_rate() -> f32 {
+    let d = DROPPED_SAMPLES.swap(0, Ordering::Relaxed);
+    let t = TOTAL_SAMPLES.swap(0, Ordering::Relaxed);
+    if t == 0 {
+        0.0
+    } else {
+        d as f32 / t as f32
     }
 }

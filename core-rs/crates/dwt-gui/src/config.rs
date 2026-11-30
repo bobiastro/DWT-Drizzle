@@ -83,6 +83,9 @@ pub struct Params {
     pub match_scale: bool,
     pub pick: String,
     pub b: String,
+    /// 内存预算（MB）：`0` = 自动。留空/0 时后端按可用内存自己决定
+    /// 「分带行数 / 排异整幅还是分带 / 并发帧组 / 帧驻留还是落盘」。
+    pub mem_budget: String,
 }
 
 impl Default for Params {
@@ -157,6 +160,7 @@ impl Default for Params {
             match_scale: false,
             pick: "H".into(),
             b: "2".into(),
+            mem_budget: "0".into(),
         }
     }
 }
@@ -323,6 +327,9 @@ impl Params {
         if let Some(v) = get("B") {
             self.b = v;
         }
+        if let Some(v) = get("mem_budget") {
+            self.mem_budget = v;
+        }
         if let Some(v) = get("tune") {
             self.tune = v;
         }
@@ -368,6 +375,7 @@ impl Params {
         put_s("out", &self.out);
         put_s("tag", &self.tag);
         put_s("A", &self.a);
+        put_s("mem_budget", &self.mem_budget);
         put_s("rej_k", &self.rej_k);
         put_s("n_star", &self.n_star);
         put_s("limit", &self.limit);
@@ -463,6 +471,8 @@ impl Params {
         c.b = f32v(&self.b, "S 指数 B")?;
         c.flux_pow = f32v(&self.flux_pow, "吞吐权重")?;
         c.fwhm_search = usizev(&self.fwhm_search, 32);
+        // 0 = 自动：后端探测可用内存后自己定预算。
+        c.mem_budget = usizev(&self.mem_budget, 0) as u64;
         c.gpu = self.gpu.clone();
         // 只有路径形态的值才是彩色路径的 `canvas_from`；`5516×4408` 这种尺寸文本
         // 是界面显示值，不能当路径喂给后端（单色管线本来也不消费它）。

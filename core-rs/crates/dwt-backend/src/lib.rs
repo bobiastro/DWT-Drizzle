@@ -29,6 +29,8 @@ pub use geometry::{
 };
 pub use pws::{FrameMetrics, PwsWeights, StackResult, derive_pws_weights, stack_aligned};
 pub mod eval;
+pub mod framestore;
+pub mod memplan;
 pub mod job;
 
 pub use eval::{EvalReport, NpyMap, StatBlock, eval_product, find_aux, load_npy_f32, map_as_img};

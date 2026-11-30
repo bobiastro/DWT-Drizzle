@@ -40,6 +40,7 @@ fn main() {
             "c_star" => cfg.c_star = val.as_u64().unwrap_or(64) as usize,
             "ref_k" => cfg.ref_k = val.as_u64().unwrap_or(0) as usize,
             "fwhm_search" => cfg.fwhm_search = val.as_u64().unwrap_or(0) as usize,
+            "mem_budget" => cfg.mem_budget = val.as_u64().unwrap_or(0),
             "jobs" => cfg.jobs = val.as_u64().unwrap_or(0) as usize,
             "crop_cover" => cfg.crop_cover = n(val),
             "pix" | "drizzle_pix" => cfg.drizzle_pix = n(val),

@@ -941,3 +941,245 @@ mod rej_mode_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 流式权重：把 `strip_weights_ext` 拆成「像素均值平面」与「单帧平面」两半。
+//
+// 原来的 `strip_weights_ext` 已经用 `mean[p] = mean_i exp(logw_i)` 分块算过一遍
+// 再逐帧重算，所以这两半的表达式与它逐字相同；拆开之后调用方可以只保留
+// `mean`（24 MB）与逐帧的标量参数，在任何需要权重的地方按帧重算一份平面，
+// 不必把 393 × 24 MB ≈ 9.5 GB 的权重矩阵整片驻留。
+// ---------------------------------------------------------------------------
+
+/// `strip_weights_ext` 的常驻部分：逐帧标量（`ln C`/`ln S`/`ln T`）、
+/// 归一化用的像素均值平面，以及单帧权重平面需要的全部参数。
+pub struct WeightCtx {
+    lc: Vec<f32>,
+    ls: Vec<f32>,
+    lt: Option<Vec<f32>>,
+    l_cap: f32,
+    a_exp: f32,
+    b_exp: f32,
+    beta: f32,
+    extra_c: f32,
+    fp: f32,
+    has_tiles: bool,
+    w: usize,
+    h: usize,
+    /// `mean_i exp(logw_i)`，长度 `w*h`
+    pub mean: Vec<f32>,
+}
+
+impl WeightCtx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        c: &[f32],
+        s: &[f32],
+        r: &Img,
+        a_exp: f32,
+        b_exp: f32,
+        beta: f32,
+        cap: f32,
+        opts: WeightOpts,
+        log_t: Option<&[f32]>,
+        tiles: Option<&[Vec<f32>]>,
+    ) -> Self {
+        let n = c.len();
+        let (h, w) = (r.h, r.w);
+        let npx = h * w;
+        let lc: Vec<f32> = c.iter().map(|v| v.max(1e-12).ln()).collect();
+        let ls: Vec<f32> = s.iter().map(|v| v.max(1e-12).ln()).collect();
+        let extra_c = opts.sharp_w;
+        let fp = opts.flux_pow;
+        let lt: Option<Vec<f32>> = match (log_t, fp) {
+            (Some(t), fp) if fp != 0.0 => Some(
+                t.iter().map(|v| if v.is_finite() && *v > 0.0 { v.ln() } else { 0.0 }).collect(),
+            ),
+            _ => None,
+        };
+        let has_tiles = tiles.is_some() && extra_c == 0.0;
+        let mut l_cap = f32::INFINITY;
+        if cap > 0.0 && cap < 1.0 && n > 1 {
+            l_cap = 0.5 * (((n - 1) as f32 * cap / (1.0 - cap)).max(1e-9)).ln();
+        }
+        const PBLK: usize = 1024;
+        let mut mean = vec![0.0f32; npx];
+        mean.par_chunks_mut(PBLK).enumerate().for_each(|(b, m)| {
+            let p0 = b * PBLK;
+            let pe = (p0 + m.len()).min(npx);
+            for (p, pj) in (p0..pe).enumerate() {
+                let rp = r.d[pj];
+                let left = a_exp * rp;
+                let right = b_exp * (1.0 - rp) + beta * rp;
+                let mut acc = 0.0f32;
+                for i in 0..n {
+                    let mut v = left * lc[i] + right * ls[i];
+                    if extra_c != 0.0 {
+                        v += extra_c * lc[i];
+                    }
+                    if let Some(lt) = lt.as_ref() {
+                        v += fp * lt[i];
+                    }
+                    if has_tiles {
+                        if let Some(tl) = tiles {
+                            v += tl[i][pj].max(1e-12).ln();
+                        }
+                    }
+                    if l_cap.is_finite() {
+                        v = if l_cap < 0.0 { l_cap } else { v.clamp(-l_cap, l_cap) };
+                    }
+                    acc += v.exp();
+                }
+                m[p] = (acc / n as f32).max(1e-30);
+            }
+        });
+        Self { lc, ls, lt, l_cap, a_exp, b_exp, beta, extra_c, fp, has_tiles, w, h, mean }
+    }
+
+    pub fn n(&self) -> usize {
+        self.lc.len()
+    }
+
+    pub fn dims(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    /// 第 `i` 帧的权重平面写进已有缓冲区（不分配；`out.len() == w*h`）。
+    pub fn one_into(&self, i: usize, r: &Img, tile: Option<&[f32]>, out: &mut [f32]) {
+        let npx = self.w * self.h;
+        let lc = self.lc[i];
+        let ls = self.ls[i];
+        let lt = self.lt.as_ref().map(|v| v[i]);
+        let (a_exp, b_exp, beta, extra_c, fp) =
+            (self.a_exp, self.b_exp, self.beta, self.extra_c, self.fp);
+        let l_cap = self.l_cap;
+        let has_tiles = self.has_tiles;
+        let mean = &self.mean;
+        out.par_chunks_mut(4096).enumerate().for_each(|(b, chunk)| {
+            let p0 = b * 4096;
+            for (p, slot) in chunk.iter_mut().enumerate() {
+                let pj = p0 + p;
+                if pj >= npx {
+                    *slot = 0.0;
+                    continue;
+                }
+                let rp = r.d[pj];
+                let mut v = a_exp * rp * lc + (b_exp * (1.0 - rp) + beta * rp) * ls;
+                if extra_c != 0.0 {
+                    v += extra_c * lc;
+                }
+                if let Some(s) = lt {
+                    v += fp * s;
+                }
+                if has_tiles {
+                    if let Some(tl) = tile {
+                        v += tl[pj].max(1e-12).ln();
+                    }
+                }
+                if l_cap.is_finite() {
+                    v = if l_cap < 0.0 { l_cap } else { v.clamp(-l_cap, l_cap) };
+                }
+                *slot = v.exp() / mean[pj];
+            }
+        });
+    }
+
+    /// 单帧权重，**串行**算。给「外面已经在按帧并行」的调用方用：
+    /// `one_into` 内部还开一层 `par_chunks_mut`，嵌套并行反而把吞吐拖到
+    /// 39 M 元素/s（实测），串行版在 8~48 路帧并行下能打满内存带宽。
+    /// 表达式与 `one_into` 逐字相同，逐元素结果一致。
+    pub fn one_into_serial(&self, i: usize, r: &Img, tile: Option<&[f32]>, out: &mut [f32]) {
+        let npx = self.w * self.h;
+        let lc = self.lc[i];
+        let ls = self.ls[i];
+        let lt = self.lt.as_ref().map(|v| v[i]);
+        let (a_exp, b_exp, beta, extra_c, fp) =
+            (self.a_exp, self.b_exp, self.beta, self.extra_c, self.fp);
+        let l_cap = self.l_cap;
+        let has_tiles = self.has_tiles;
+        let mean = &self.mean;
+        for (pj, slot) in out.iter_mut().enumerate() {
+            if pj >= npx {
+                *slot = 0.0;
+                continue;
+            }
+            let rp = r.d[pj];
+            let mut v = a_exp * rp * lc + (b_exp * (1.0 - rp) + beta * rp) * ls;
+            if extra_c != 0.0 {
+                v += extra_c * lc;
+            }
+            if let Some(s) = lt {
+                v += fp * s;
+            }
+            if has_tiles {
+                if let Some(tl) = tile {
+                    v += tl[pj].max(1e-12).ln();
+                }
+            }
+            if l_cap < 0.0 {
+                v = l_cap;
+            } else {
+                v = v.clamp(-l_cap, l_cap);
+            }
+            *slot = v.exp() / mean[pj];
+        }
+    }
+
+    /// 一批帧的权重平面（按帧并行，帧内串行）。`out[b]` 对应第 `first + b` 帧。
+    pub fn many_into(
+        &self,
+        first: usize,
+        n: usize,
+        r: &Img,
+        tiles: Option<&[Vec<f32>]>,
+        out: &mut [Img],
+    ) {
+        out[..n].par_iter_mut().enumerate().for_each(|(b, w)| {
+            let i = first + b;
+            let tile = tiles.and_then(|t| t.get(i)).map(|v| v.as_slice());
+            self.one_into_serial(i, r, tile, &mut w.d);
+        });
+    }
+
+    /// 第 `i` 帧的权重平面（与 `strip_weights_ext` 的 `out[i]` 逐位相同）。
+    pub fn one(&self, i: usize, r: &Img, tile: Option<&[f32]>) -> Img {
+        let npx = self.w * self.h;
+        let mut o = Img::new(self.w, self.h);
+        let lc = self.lc[i];
+        let ls = self.ls[i];
+        let lt = self.lt.as_ref().map(|v| v[i]);
+        let (a_exp, b_exp, beta, extra_c, fp) =
+            (self.a_exp, self.b_exp, self.beta, self.extra_c, self.fp);
+        let l_cap = self.l_cap;
+        let has_tiles = self.has_tiles;
+        let mean = &self.mean;
+        o.d.par_chunks_mut(4096).enumerate().for_each(|(b, out)| {
+            let p0 = b * 4096;
+            for (p, slot) in out.iter_mut().enumerate() {
+                let pj = p0 + p;
+                if pj >= npx {
+                    *slot = 0.0;
+                    continue;
+                }
+                let rp = r.d[pj];
+                let mut v = a_exp * rp * lc + (b_exp * (1.0 - rp) + beta * rp) * ls;
+                if extra_c != 0.0 {
+                    v += extra_c * lc;
+                }
+                if let Some(s) = lt {
+                    v += fp * s;
+                }
+                if has_tiles {
+                    if let Some(tl) = tile {
+                        v += tl[pj].max(1e-12).ln();
+                    }
+                }
+                if l_cap.is_finite() {
+                    v = if l_cap < 0.0 { l_cap } else { v.clamp(-l_cap, l_cap) };
+                }
+                *slot = v.exp() / mean[pj];
+            }
+        });
+        o
+    }
+}
