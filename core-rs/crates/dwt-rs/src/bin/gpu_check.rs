@@ -27,12 +27,14 @@ fn main() {
         "probe" => probe(),
         "bench" => bench(&argv[1..]),
         "emit" => emit(&argv[1..]),
+        "cfa" => cfa(),
         _ => {
             eprintln!(
                 "usage:\n  \
                  gpu_check probe\n  \
                  gpu_check bench [--frames N] [--scale S] [--crop WxH] [--cpu-only] [--gpu-only]\n  \
-                 gpu_check emit --out DIR [--frames N] [--crop WxH]"
+                 gpu_check emit --out DIR [--frames N] [--crop WxH]
+                   gpu_check cfa  — CFA 掩码路径的 CPU/GPU 逐位对照（合成数据，无管线噪声）"
             );
             2
         }
@@ -273,6 +275,21 @@ fn bench(args: &[String]) -> i32 {
     let dx = vec![0.0f32; n];
     let dy = vec![0.0f32; n];
     let plan = Plan::new(w, h, &dx, &dy, o.scale, margin);
+    // 平移特例的 2×3 仿射：X = s·x + s·ux + ox（作用在像素索引 +0.5 上）
+    let p: Vec<f32> = (0..n)
+        .flat_map(|i| {
+            [
+                o.scale,
+                0.0,
+                o.scale * dx[i] + plan.ox,
+                0.0,
+                o.scale,
+                o.scale * dy[i] + plan.oy,
+                0.0,
+                0.0,
+            ]
+        })
+        .collect();
     println!(
         "[bench] 输出网格 {}x{}（{:.2} Mpx）drizzle_style={drz} margin={margin}",
         plan.w,
@@ -324,6 +341,7 @@ fn bench(args: &[String]) -> i32 {
     if !o.cpu_only {
         let gpu_in = dwt_rs::gpu::GpuInput {
             frames: &frames,
+            rej_frames: None,
             r: &rfield,
             c: &c,
             s: &s,
@@ -344,8 +362,9 @@ fn bench(args: &[String]) -> i32 {
             pixfrac,
             ow: plan.w,
             oh: plan.h,
-            ux: &dx,
-            uy: &dy,
+            p: &p,
+            cfa_mask: 0,
+            canvas: None,
         };
         // 设备初始化（D3D12 ~2 s，含 WGSL 编译）只在该进程第一次调用时发生；
         // 先热身一次，第二次才是「稳定态」的耗时。
@@ -360,7 +379,7 @@ fn bench(args: &[String]) -> i32 {
         }
         let t = Instant::now();
         match dwt_rs::gpu::stack_gpu(&gpu_in) {
-            Ok((gimg, gneff)) => {
+            Ok((gimg, gneff, _gr)) => {
                 let dt = t.elapsed().as_secs_f64();
                 println!("[bench][gpu] {} {:.3}s", dwt_rs::gpu::adapter_info(), dt);
                 if let Some((cimg, cneff)) = cpu_img {
@@ -418,4 +437,214 @@ fn bench(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+// ---------------------------------------------------------------------------
+// cfa — CFA 掩码 gather 的对照测试
+// ---------------------------------------------------------------------------
+//
+// 合成 5 帧小图（非平滑的确定性伪随机值 + 亚像素平移 + 一帧 theta），用
+// `mask2("RGGB", 'G')` 走 CPU `drizzle_add_many` 与 GPU gather，逐像素比。
+// 这条路径不受配准/权重/排异干扰，所以 corr 必须是 1（或只剩 f32 舍入）。
+fn cfa() -> i32 {
+    use dwt_rs::drizzle::{drizzle_add_many, Acc, FramePlace, Plan};
+    let (w, h, n) = (128usize, 96usize, 5usize);
+    let mut mosaics: Vec<Img> = Vec::new();
+    let mut wts: Vec<Img> = Vec::new();
+    let (mut ux, mut uy, mut th, mut kk) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut seed = 0x1234_5678u32;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / ((1u32 << 24) as f32)
+    };
+    for i in 0..n {
+        let mut im = Img::new(w, h);
+        for v in im.d.iter_mut() {
+            *v = 0.01 + 0.02 * rnd() + (i as f32) * 1e-4;
+        }
+        mosaics.push(im);
+        let mut m = Img::new(w, h);
+        for (j, v) in m.d.iter_mut().enumerate() {
+            // 权重必须与 GPU `k_weights` 重算的结果一致（a_exp=b_exp=beta=cap=0 → 1.0），
+            // 否则比较的是「两套权重」而不是「两套采样」。
+            let _ = (j, i);
+            *v = 1.0;
+        }
+        wts.push(m);
+        ux.push(0.37 * i as f32 - 0.74);
+        uy.push(0.23 * i as f32 - 0.46);
+        let thr: f32 = std::env::var("DWT_CFA_TH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        th.push(if i == 3 { thr } else { 0.0 });
+        kk.push(1.0);
+    }
+    let plan = Plan::new(w, h, &vec![0.0f32; n], &vec![0.0f32; n], 1.0, 1.0);
+    let mask = dwt_rs::cfa::mask2("RGGB", 'G');
+    let Some(mask) = mask else {
+        println!("[cfa] mask2 失败");
+        return 1;
+    };
+    let dpix: f32 = std::env::var("DWT_CFA_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2.3);
+    let use_mask = std::env::var("DWT_CFA_NOMASK").is_err();
+    let mut acc = Acc::new(plan);
+    let places: Vec<FramePlace<'_>> = (0..n)
+        .map(|i| FramePlace {
+            img: &mosaics[i],
+            ux: ux[i],
+            uy: uy[i],
+            theta: th[i],
+            k: kk[i],
+            w: &wts[i].d,
+            vsrc: None,
+            cfa: if use_mask { Some((&mask, 0, 0)) } else { None },
+        })
+        .collect();
+    drizzle_add_many(&mut acc, &places, dpix);
+    let ci = acc.finish();
+
+    let cs = vec![1.0f32; n];
+    let sg = vec![1.0f32; n];
+    let p: Vec<f32> = (0..n)
+        .flat_map(|i| {
+            let r = th[i].to_radians();
+            let (ct, st) = (r.cos(), r.sin());
+            [
+                plan.s * kk[i] * ct,
+                -plan.s * kk[i] * st,
+                plan.s * ux[i] + plan.ox,
+                plan.s * kk[i] * st,
+                plan.s * kk[i] * ct,
+                plan.s * uy[i] + plan.oy,
+                0.0,
+                0.0,
+            ]
+        })
+        .collect();
+    let wi: Vec<&[f32]> = (0..n).map(|i| wts[i].d.as_slice()).collect();
+    let mut cmask = 0u32;
+    for r in 0..2 {
+        for c in 0..2 {
+            if mask[r][c] {
+                cmask |= 1 << (r * 2 + c);
+            }
+        }
+    }
+    let gin = dwt_rs::gpu::GpuInput {
+        frames: &mosaics,
+        rej_frames: None,
+        r: &mosaics[0],
+        c: &cs,
+        s: &sg,
+        sig: &[],
+        has_sig: false,
+        a_exp: 0.0,
+        b_exp: 0.0,
+        beta: 0.0,
+        cap: 0.0,
+        sky: 0.0,
+        rej_k: 0.0,
+        rej_frac: 0.0,
+        m_ratio: 0.0,
+        drizzle_style: true,
+        s_scale: plan.s,
+        ox: plan.ox,
+        oy: plan.oy,
+        pixfrac: dpix,
+        ow: plan.w,
+        oh: plan.h,
+        p: &p,
+        cfa_mask: if use_mask { cmask } else { 0 },
+        canvas: None,
+    };
+    let gi = match dwt_rs::gpu::stack_gpu(&gin) {
+        Ok((img, _neff, _r)) => img,
+        Err(e) => {
+            println!("[cfa] GPU 失败：{e}");
+            return 1;
+        }
+    };
+    // 无掩码对照：同数据、同仿射，只关掉 CFA 相位选择。
+    {
+        let mut acc2 = Acc::new(plan);
+        let places2: Vec<FramePlace<'_>> = (0..n)
+            .map(|i| FramePlace {
+                img: &mosaics[i],
+                ux: ux[i],
+                uy: uy[i],
+                theta: th[i],
+                k: kk[i],
+                w: &wts[i].d,
+                vsrc: None,
+                cfa: None,
+            })
+            .collect();
+        drizzle_add_many(&mut acc2, &places2, dpix);
+        let c2 = acc2.finish();
+        let gin2 = dwt_rs::gpu::GpuInput { cfa_mask: 0, ..gin };
+        match dwt_rs::gpu::stack_gpu(&gin2) {
+            Ok((g2, _, _)) => {
+                let (mut mx2, mut cnt) = (0.0f32, 0u64);
+                let (mut sa2, mut sb2) = (0.0f64, 0.0f64);
+                for q in 0..c2.d.len() {
+                    let (x, y) = (c2.d[q], g2.d[q]);
+                    if x.is_finite() && y.is_finite() {
+                        cnt += 1;
+                        mx2 = mx2.max((x - y).abs());
+                        sa2 += x as f64;
+                        sb2 += y as f64;
+                    }
+                }
+                println!(
+                    "[cfa] 无掩码对照：n={cnt} max|Δ|={mx2:.3e} 均值 A={:.6e} B={:.6e}",
+                    sa2 / cnt.max(1) as f64,
+                    sb2 / cnt.max(1) as f64
+                );
+            }
+            Err(e) => println!("[cfa] 无掩码 GPU 失败：{e}"),
+        }
+    }
+
+    let (mut both, mut only_a, mut only_b) = (0usize, 0usize, 0usize);
+    let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut mx = 0.0f32;
+    for q in 0..ci.d.len() {
+        let (a, b) = (ci.d[q], gi.d[q]);
+        match (a.is_finite(), b.is_finite()) {
+            (true, true) => {
+                both += 1;
+                let (fa, fb) = (a as f64, b as f64);
+                sa += fa;
+                sb += fb;
+                saa += fa * fa;
+                sbb += fb * fb;
+                sab += fa * fb;
+                mx = mx.max((fa - fb).abs() as f32);
+            }
+            (true, false) => only_a += 1,
+            (false, true) => only_b += 1,
+            (false, false) => {}
+        }
+    }
+    let nn = both.max(1) as f64;
+    let corr = (sab / nn - (sa / nn) * (sb / nn))
+        / (((saa / nn - (sa / nn).powi(2)).sqrt()) * ((sbb / nn - (sb / nn).powi(2)).sqrt()).max(1e-30));
+    println!(
+        "[cfa] 两侧都有效 {both}，仅A {only_a}，仅B {only_b}；corr={corr:.10} max|Δ|={mx:.3e} 均值 A={:.6e} B={:.6e}",
+        sa / nn,
+        sb / nn
+    );
+    for pct in [0.5f32, 0.9, 0.99] {
+        let mut d: Vec<f32> = (0..ci.d.len())
+            .filter(|&q| ci.d[q].is_finite() && gi.d[q].is_finite())
+            .map(|q| (ci.d[q] - gi.d[q]).abs())
+            .collect();
+        d.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        println!("[cfa] |Δ| p{:.0}={:.3e}", pct * 100.0, d[((d.len() - 1) as f32 * pct) as usize]);
+    }
+    if only_a == 0 && only_b == 0 && mx < 1e-6 {
+        println!("[cfa] PASS：逐位一致");
+        0
+    } else {
+        println!("[cfa] DIFF：需要定位");
+        1
+    }
 }

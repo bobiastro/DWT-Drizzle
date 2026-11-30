@@ -333,8 +333,10 @@ fn gpu_matches_cpu_stack() {
     let mut wt = strip_weights(&c, &s, &r, 6.0, 2.0, 0.0, 0.25);
     let cpu = stack_strip(&frames, &mut wt, Some(&r), sky, 0.0, 1.0 / 3.0, Some(&sig));
 
-    let ux = vec![0.0f32; n];
-    let uy = vec![0.0f32; n];
+    // 平移特例的 2×3 仿射（p0..p5 逐帧；后两位是 CFA 相位）
+    let p: Vec<f32> = (0..n)
+        .flat_map(|_| [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        .collect();
     let gpu_in = crate::gpu::GpuInput {
         frames: &frames,
         r: &r,
@@ -357,10 +359,12 @@ fn gpu_matches_cpu_stack() {
         pixfrac: 1.0,
         ow: w,
         oh: h,
-        ux: &ux,
-        uy: &uy,
+        p: &p,
+        canvas: None,
+        cfa_mask: 0,
+        rej_frames: None,
     };
-    let (gpu, neff) = crate::gpu::stack_gpu(&gpu_in).expect("gpu stack");
+    let (gpu, neff, _rate) = crate::gpu::stack_gpu(&gpu_in).expect("gpu stack");
     for p in 0..w * h {
         let d = (cpu.image.d[p] - gpu.d[p]).abs();
         assert!(d < 1e-6, "pixel {p}: cpu {} gpu {}", cpu.image.d[p], gpu.d[p]);

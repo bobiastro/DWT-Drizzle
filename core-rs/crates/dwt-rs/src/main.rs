@@ -3179,9 +3179,6 @@ fn run_pipeline(    a: &Args,
         "gpu" | "force" | "on" => "gpu",
         _ => "auto",
     };
-    if register && gpu_mode != "cpu" {
-        println!("[GPU] 配准路径走 CPU（wgpu kernel 目前只支持平移）");
-    }
     if let Some(why) = gpu_unhonored(&a) {
         if gpu_mode != "cpu" {
             println!("[GPU] 跳过：{why} 只有 CPU 路径消费，改用 CPU 叠加");
@@ -3198,9 +3195,26 @@ fn run_pipeline(    a: &Args,
                 let dy = vec![0.0f32; frames.len()];
                 let scale = if drz { a.dscale } else { 1.0 };
                 let plan = Plan::new(w, h, &dx, &dy, scale, margin);
+                // 平移是仿射的特例：`X = s·x + (s·ux + ox)`，作用在像素索引 +0.5 上，
+                // 与 `drizzle::drizzle_add_many` 的 `cx = plan.s·(xc + ux) + plan.ox` 同源。
+                let p: Vec<f32> = (0..frames.len())
+                    .flat_map(|i| {
+                        [
+                            scale,
+                            0.0,
+                            scale * dx[i] + plan.ox,
+                            0.0,
+                            scale,
+                            scale * dy[i] + plan.oy,
+                            0.0,
+                            0.0,
+                        ]
+                    })
+                    .collect();
                 lsp_plan = Some(plan);
                 let gpu_in = dwt_rs::gpu::GpuInput {
                     frames: &frames,
+                    rej_frames: None,
                     r: &rfield,
                     c: &c,
                     s: &s,
@@ -3223,12 +3237,13 @@ fn run_pipeline(    a: &Args,
                     pixfrac: a.dpix,
                     ow: plan.w,
                     oh: plan.h,
-                    ux: &dx,
-                    uy: &dy,
+                    p: &p,
+                    cfa_mask: 0,
+                    canvas: None,
                 };
                 let t_gpu = Instant::now();
                 match dwt_rs::gpu::stack_gpu(&gpu_in) {
-                    Ok((img, neff_g)) => {
+                    Ok((img, neff_g, _rate)) => {
                         println!(
                             "[GPU] {}  {}x{}  用时 {:.2}s",
                             dwt_rs::gpu::adapter_info(),
@@ -3399,6 +3414,136 @@ fn run_pipeline(    a: &Args,
         // grid's scale: with `acc.s = plan.s/g` the sample then lands whole in one
         // cell (`--drizzle-pixfrac 1`, no partial coverage anywhere).
         let pf = if grid_g > 1 { pf / acc_s } else { pf };
+        // ---- GPU：任意仿射 + 画布空间排异 ---------------------------------
+        // 到这里 `acc_plan` / `pf` 都定了，仿射系数可以直接由 `sims` + `acc_plan`
+        // 拼出来（`Plan::s·(k·R(θ)·xc + u) + o`，展开即 2×3）：配准**求解**留在 CPU，
+        // 累加 / 权重 / 排异整段下沉到 GPU。
+        // CFA（真拜耳）：帧换成逐通道 mosaic，相位掩码进 `cfa_mask`，其余同一条 gather。
+        // 相位偏移与 CPU 的 `FramePlace::cfa` 同源（锚帧裁切原点 `y0/x0` 的奇偶）。
+        let gpu_cfa_mask: Option<[[bool; 2]; 2]> = if raw {
+            cfa::mask2(pattern.unwrap_or("RGGB"), ch.unwrap_or('G'))
+        } else {
+            None
+        };
+        let gpu_raw_ok = !raw || (gpu_cfa_mask.is_some() && mosaics.len() == frames.len());
+        let gpu_drz: Option<(Img, Vec<f32>, f32)> = if gpu_mode != "cpu"
+            && gpu_unhonored(&a).is_none()
+            && gpu_raw_ok
+            && a.kernel != "psfmatch"
+            && a.kernel != "psf"
+        {
+            if !dwt_rs::gpu::available() {
+                println!("[wgpu][fallback] reason=no_hardware_adapter（软件适配器不算）");
+                None
+            } else {
+                let n = frames.len();
+                let mut fp6 = vec![0.0f32; 8 * n];
+                let (cpy, cpx) = ((y0 % 2) as f32, (x0 % 2) as f32);
+                for (i, sm) in sims.iter().enumerate() {
+                    // `FramePlace::theta` 是**度**（drizzle.rs 里 `to_radians()`）
+                    let (st, ct) = (sm.theta.to_radians().sin(), sm.theta.to_radians().cos());
+                    let k = sm.k;
+                    fp6[8 * i] = acc_s * k * ct;
+                    fp6[8 * i + 1] = -acc_s * k * st;
+                    fp6[8 * i + 2] = acc_s * sm.ux + acc_plan.ox;
+                    fp6[8 * i + 3] = acc_s * k * st;
+                    fp6[8 * i + 4] = acc_s * k * ct;
+                    fp6[8 * i + 5] = acc_s * sm.uy + acc_plan.oy;
+                    fp6[8 * i + 6] = cpy;
+                    fp6[8 * i + 7] = cpx;
+                }
+                let mut cmask = 0u32;
+                if let Some(m) = gpu_cfa_mask.as_ref() {
+                    for (r, row) in m.iter().enumerate() {
+                        for (c, on) in row.iter().enumerate() {
+                            if *on {
+                                cmask |= 1 << (r * 2 + c);
+                            }
+                        }
+                    }
+                }
+                // CFA 也走画布空间排异（CPU 那边 `register||geom` 对 CFA 同样成立）；
+                // 锚/尺度在插值平面上统计，所以 `rej_frames` 指回 `frames`。
+                let canvas = if a.rej_k > 0.0 {
+                    let kclip = if a.rej_mode == RejMode::Esd {
+                        (0.5 * a.rej_k).max(1.0)
+                    } else {
+                        a.rej_k
+                    };
+                    Some(dwt_rs::gpu::CanvasRej {
+                        kclip,
+                        gate: REJ_GATE,
+                        scale_k: a.rej_k.max(2.0),
+                        mstep: (n / 24).max(1),
+                    })
+                } else {
+                    None
+                };
+                // CFA 累加的是逐通道 mosaic（与 `FramePlace.img` 同源），不是插值平面：
+                // 平面只用于配准/权重；把平面喂给 gather 会让相位掩码挑到重建像素。
+                let gpu_frames: &[Img] = if gpu_cfa_mask.is_some() { &mosaics } else { &frames };
+                // 排异统计始终用插值平面（CPU 的 `reject_ext(&frames, …)` 同源）。
+                let gpu_rej_frames = if gpu_cfa_mask.is_some() { Some(&frames[..]) } else { None };
+                let gpu_in = dwt_rs::gpu::GpuInput {
+                    frames: gpu_frames,
+                    rej_frames: gpu_rej_frames,
+                    r: &rfield,
+                    c: &c,
+                    s: &s,
+                    sig: &sigmas,
+                    has_sig: false,
+                    a_exp: a.a_exp,
+                    b_exp: a.b_exp,
+                    beta: a.beta,
+                    cap: a.max_share,
+                    sky: sky0,
+                    rej_k: a.rej_k,
+                    rej_frac: REJ_GATE,
+                    m_ratio: 0.0,
+                    drizzle_style: true,
+                    s_scale: acc_s,
+                    ox: acc_plan.ox,
+                    oy: acc_plan.oy,
+                    pixfrac: pf,
+                    ow: acc_plan.w,
+                    oh: acc_plan.h,
+                    p: &fp6,
+                    cfa_mask: cmask,
+                    canvas,
+                };
+                let t_gpu = Instant::now();
+                match dwt_rs::gpu::stack_gpu(&gpu_in) {
+                    Ok((img, cov, grate)) => {
+                        println!(
+                            "[GPU] {}  {}x{}  用时 {:.2}s",
+                            dwt_rs::gpu::adapter_info(),
+                            img.w,
+                            img.h,
+                            t_gpu.elapsed().as_secs_f32()
+                        );
+                        Some((img, cov, grate))
+                    }
+                    Err(e) => {
+                        println!("[GPU] 失败（回退 CPU）：{e}");
+                        println!("[wgpu][fallback] reason=stack_failed:{e}");
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((gimg, gcov, grate)) = gpu_drz {
+            let img = dwt_rs::drizzle::upsample(&gimg, &plan, grid_g);
+            cov_acc = dwt_rs::drizzle::upsample_slice(
+                &gcov, acc_plan.w, acc_plan.h, plan.w, plan.h, grid_g, false,
+            );
+            println!(
+                "[drizzle] 输出 {}x{}  scale={} pixfrac={} (x{}) drop_mul={}  ox={} oy={}",
+                img.w, img.h, plan.s, a.dpix, pf, dmul, plan.ox, plan.oy
+            );
+            (img, Vec::new(), grate)
+        } else {
         let rate = if a.rej_k > 0.0 {
             if register || a.geom.is_some() {
                 let (_, _, sig) = sharp_ref_sim(&frames, &ref_idx, &sims, &acc_plan, &stars, probe, pf);
@@ -3601,6 +3746,7 @@ fn run_pipeline(    a: &Args,
             );
         }
         (img, Vec::new(), rate)
+        }
     } else {
         let res = stack_strip_mode(
             &frames,
