@@ -270,6 +270,83 @@ pub fn crop_box(
     max_rect_block(&mask, w, h, 8, 0.99)
 }
 
+/// 盒均值（窗口 `k`，边界按复制处理）。用来抹平 drizzle 落点相位造成的针孔。
+///
+/// 行/列各做一次滑动窗口（前缀和，O(n)），只额外占一张 `w×h` f32。
+fn box_mean(src: &[f32], w: usize, h: usize, k: usize) -> Vec<f32> {
+    let r = (k / 2).max(1);
+    let mut tmp = vec![0f32; w * h];
+    let mut pre = vec![0f64; w.max(h) + 1];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        for x in 0..w {
+            pre[x + 1] = pre[x] + row[x] as f64;
+        }
+        for x in 0..w {
+            let lo = x.saturating_sub(r);
+            let hi = (x + r + 1).min(w);
+            tmp[y * w + x] = ((pre[hi] - pre[lo]) / (hi - lo) as f64) as f32;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for x in 0..w {
+        for y in 0..h {
+            pre[y + 1] = pre[y] + tmp[y * w + x] as f64;
+        }
+        for y in 0..h {
+            let lo = y.saturating_sub(r);
+            let hi = (y + r + 1).min(h);
+            out[y * w + x] = ((pre[hi] - pre[lo]) / (hi - lo) as f64) as f32;
+        }
+    }
+    out
+}
+
+/// 与 [`crop_box`] 同一套判据，但先按 drizzle 倍率把覆盖场抹平一次。
+///
+/// 为什么需要它：2× drizzle 时每个输出像素只被约 93% 的帧命中（`pixfrac<1`
+/// 的落点相位决定），覆盖场里因此有 ~0.5% 的随机针孔。`max_rect_block` 的
+/// 8×8 块投票 `keep=0.99` 意味着「块内一个洞都不许有」，27% 的内区块被随机
+/// 否掉，最大矩形退化成一横条（用户实测 4362×1049）。这里用 `24·scale` 的盒
+/// 均值把针孔抹平，再把阈值挂到稳健平台（中位数）而不是 p99.5 热点：
+/// 判据仍是「覆盖 ≥ frac 的帧」，只是不再被个别热点和单像素针孔带偏。
+///
+/// `scale <= 1` 时原样转调 [`crop_box`]，1× 路径行为不变。
+pub fn crop_box_scaled(
+    ncov: &[f32],
+    w: usize,
+    h: usize,
+    frac: f64,
+    min_frames: f64,
+    scale: f64,
+) -> Option<(usize, usize, usize, usize)> {
+    if ncov.len() < w * h || w == 0 || h == 0 {
+        return None;
+    }
+    if !(scale > 1.0 + 1e-6) {
+        return crop_box(ncov, w, h, frac, min_frames);
+    }
+    let mut clean: Vec<f32> = ncov[..w * h].to_vec();
+    for v in clean.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    let k = ((24.0 * scale).round() as usize).clamp(3, 96);
+    let sm = box_mean(&clean, w, h, k);
+    let plateau = nan_percentile(&sm, 50.0);
+    if !plateau.is_finite() || plateau <= 0.0 {
+        return None;
+    }
+    let thr = min_frames.max(frac * plateau);
+    let mask: Vec<bool> = sm.iter().map(|v| (*v as f64) >= thr).collect();
+    if !mask.iter().any(|b| *b) {
+        return None;
+    }
+    let mask = closing(&mask, w, h, 9);
+    max_rect_block(&mask, w, h, 8, 0.99)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +373,26 @@ mod tests {
         let (y0, y1, x0, x1) = crop_box(&cov, w, h, 0.9, 3.0).expect("box");
         assert!(y0 <= 6 && y1 >= 78 && x0 <= 10 && x1 >= 74, "box {y0} {y1} {x0} {x1}");
         assert!(x1 - x0 >= 64 && y1 - y0 >= 68);
+    }
+
+    #[test]
+    fn scaled_box_survives_drizzle_pinholes() {
+        // 2× drizzle：每像素约 93% 命中 → 覆盖场里全是单像素针孔。
+        let (w, h) = (320, 256);
+        let mut cov = vec![0f32; w * h];
+        let mut seed = 12345u32;
+        for v in cov.iter_mut() {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            *v = if (seed >> 16) % 100 < 93 { 360.0 } else { 0.0 };
+        }
+        let s = crop_box_scaled(&cov, w, h, 0.9, 3.0, 2.0).expect("scaled box");
+        let area = (s.1 - s.0) * (s.3 - s.2);
+        assert!(area >= w * h * 98 / 100, "scaled box {s:?} 面积 {area} / {}", w * h);
+        // 1× 路径必须与老行为完全一致。
+        assert_eq!(
+            crop_box_scaled(&cov, w, h, 0.9, 3.0, 1.0),
+            crop_box(&cov, w, h, 0.9, 3.0)
+        );
     }
 
     #[test]

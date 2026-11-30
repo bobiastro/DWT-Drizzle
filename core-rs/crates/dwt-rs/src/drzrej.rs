@@ -111,51 +111,106 @@ pub fn winsor_block_scale(
     }
 
     // ---- 1. per-pixel cross-frame sigma (`_s_pix = np.nanstd(v, axis=0)`) ----
-    // Welford, in f64: the frames sit on a ~1e-3 pedestal with 1e-4 noise, so a
-    // plain sum of squares would lose most of the variance to cancellation.
-    let mut cnt = vec![0u32; npx];
-    let mut mean = vec![0f64; npx];
-    let mut m2 = vec![0f64; npx];
-    for (i, f) in frames.iter().enumerate() {
-        let sim = &sims[i];
-        let th = sim.theta.to_radians();
-        let (ct, st) = (th.cos(), th.sin());
-        let w = f.w;
-        let wm = &wts[i];
-        for y in 0..f.h {
-            let yc = y as f32 + 0.5;
-            for x in 0..w {
-                let p = y * w + x;
-                let v = f.d[p];
-                // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
-                // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
-                // 不改变排异语义。
-                if p >= wm.d.len() {
-                    continue;
+    // 只在 `::WINSOR_ST` 的交点上累加：`lim`（步 2）与块均值（步 3）都只读
+    // `qy%WINSOR_ST==0 && qx%WINSOR_ST==0` 的画布像素，其余 8/9 的 sigma 从来
+    // 不进任何判据。交点网格把累加器从 24.3M 像素降到 2.7M，才让「按帧分块
+    // 并行」在 9 GB 预算内成立（每块 sum/sumsq/cnt ≈ 54 MB）。
+    //
+    // 同时把逐样 Welford（每样一次除法，2.4G 次）换成 f64 的 Σx / Σx²：
+    // 数据是 ~1e-3 的天光台阶 + 1e-4 噪声，f64 有一整段余量
+    // （Σx² ≈ 4e-4，f64 相对 1e-16 ⇒ 绝对误差 ~1e-17，而方差 ~1e-8），
+    // 与 Welford 的差在 sigma 上是 1e-9 相对量，判据不受影响。
+    let ntw = ow.div_ceil(WINSOR_ST);
+    let nth = oh.div_ceil(WINSOR_ST);
+    let ntap = ntw * nth;
+    let nchunk = frames
+        .len()
+        .div_ceil(64)
+        .clamp(1, rayon::current_num_threads().max(1))
+        .min(8);
+    let per = frames.len().div_ceil(nchunk).max(1);
+    // 覆盖位图：步 4 用「这个像素至少落过一个样本」来决定要不要广播块尺度，
+    // 而交点网格丢掉了 8/9 像素的计数。位图只多 3 MB/块，语义与原 `cnt[q]>0`
+    // 完全一致（每个样本都置位，与是否落在交点上无关）。
+    let nbyte = npx.div_ceil(8);
+    let parts: Vec<(Vec<f64>, Vec<f64>, Vec<u32>, Vec<u8>)> = (0..nchunk)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per;
+            let i1 = ((c + 1) * per).min(frames.len());
+            let mut sum = vec![0f64; ntap];
+            let mut sq = vec![0f64; ntap];
+            let mut n = vec![0u32; ntap];
+            let mut hit = vec![0u8; nbyte];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = &frames[i];
+                let w = f.w;
+                let wm = &wts[i];
+                for y in 0..f.h {
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        let p = y * w + x;
+                        let v = f.d[p];
+                        // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
+                        // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
+                        // 不改变排异语义。
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        if !(wm.d[p] > 0.0) || !v.is_finite() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        let (qy, qx) = (q / ow, q % ow);
+                        hit[q >> 3] |= 1u8 << (q & 7);
+                        if qy % WINSOR_ST != 0 || qx % WINSOR_ST != 0 {
+                            continue;
+                        }
+                        let t = (qy / WINSOR_ST) * ntw + qx / WINSOR_ST;
+                        let v = v as f64;
+                        sum[t] += v;
+                        sq[t] += v * v;
+                        n[t] += 1;
+                    }
                 }
-                if !(wm.d[p] > 0.0) || !v.is_finite() {
-                    continue;
-                }
-                let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
-                    continue;
-                };
-                let v = v as f64;
-                let n = cnt[q] + 1;
-                cnt[q] = n;
-                let d = v - mean[q];
-                mean[q] += d / n as f64;
-                m2[q] += d * (v - mean[q]);
             }
+            (sum, sq, n, hit)
+        })
+        .collect();
+    let mut cnt = vec![0u32; ntap];
+    let mut sum = vec![0f64; ntap];
+    let mut sq = vec![0f64; ntap];
+    let mut hit = vec![0u8; nbyte];
+    for (ps, pss, pn, ph) in parts {
+        for t in 0..ntap {
+            cnt[t] += pn[t];
+            sum[t] += ps[t];
+            sq[t] += pss[t];
+        }
+        for b in 0..nbyte {
+            hit[b] |= ph[b];
         }
     }
     let mut sigma = vec![0f32; npx];
-    for q in 0..npx {
-        if cnt[q] >= 2 {
-            sigma[q] = (m2[q] / cnt[q] as f64).max(0.0).sqrt() as f32;
+    for ty in 0..nth {
+        for tx in 0..ntw {
+            let t = ty * ntw + tx;
+            if cnt[t] >= 2 {
+                let n = cnt[t] as f64;
+                let mean = sum[t] / n;
+                let var = (sq[t] / n - mean * mean).max(0.0);
+                sigma[ty * WINSOR_ST * ow + tx * WINSOR_ST] = var.sqrt() as f32;
+            }
         }
     }
-    drop(mean);
-    drop(m2);
+    drop(sum);
+    drop(sq);
+    drop(cnt);
 
     // ---- 2. per-block winsor limit (`lim = k*median(sp[sy0:sy1, sx0:sx1])`) --
     let bw = ow.div_ceil(REJ_BLOCK);
@@ -207,50 +262,74 @@ pub fn winsor_block_scale(
     // Python subsamples the *output* grid by `st` before the block reduce
     // (`dv = blk[:, gc]`, `blk` already `dev[:, ::st, ::st]`), so only 1/9 of
     // the taps enter; that is also what keeps this pass cheap.
+    // 块累加器只有 87×69 个，按帧分块并行几乎零成本；`lim`/`anchor` 只读。
+    let nchunk3 = frames
+        .len()
+        .div_ceil(64)
+        .clamp(1, rayon::current_num_threads().max(1))
+        .min(8);
+    let per3 = frames.len().div_ceil(nchunk3).max(1);
+    let bparts: Vec<(Vec<f64>, Vec<u64>)> = (0..nchunk3)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per3;
+            let i1 = ((c + 1) * per3).min(frames.len());
+            let mut bsum = vec![0f64; bw * bh];
+            let mut bcnt = vec![0u64; bw * bh];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = &frames[i];
+                let w = f.w;
+                let wm = &wts[i];
+                for y in 0..f.h {
+                    if y % WINSOR_ST != 0 {
+                        continue;
+                    }
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        let p = y * w + x;
+                        let v = f.d[p];
+                        // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
+                        // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
+                        // 不改变排异语义。
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        if !(wm.d[p] > 0.0) || !v.is_finite() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        let (qy, qx) = (q / ow, q % ow);
+                        if qy % WINSOR_ST != 0 || qx % WINSOR_ST != 0 {
+                            continue;
+                        }
+                        let a = anchor.d[q];
+                        if !a.is_finite() {
+                            continue;
+                        }
+                        let d = (v - a).abs();
+                        if !d.is_finite() {
+                            continue;
+                        }
+                        let bi = (qy / REJ_BLOCK) * bw + qx / REJ_BLOCK;
+                        bsum[bi] += d.min(lim[bi]) as f64;
+                        bcnt[bi] += 1;
+                    }
+                }
+            }
+            (bsum, bcnt)
+        })
+        .collect();
     let mut bsum = vec![0f64; bw * bh];
     let mut bcnt = vec![0u64; bw * bh];
-    for (i, f) in frames.iter().enumerate() {
-        let sim = &sims[i];
-        let th = sim.theta.to_radians();
-        let (ct, st) = (th.cos(), th.sin());
-        let w = f.w;
-        let wm = &wts[i];
-        for y in 0..f.h {
-            if y % WINSOR_ST != 0 {
-                continue;
-            }
-            let yc = y as f32 + 0.5;
-            for x in 0..w {
-                let p = y * w + x;
-                let v = f.d[p];
-                // 边界守卫：权重图的形状可能比帧短一截（`--crop` 只裁一侧时出现过
-                // `len is 1440000 but the index is 1440000`）。越界即视为无权重，
-                // 不改变排异语义。
-                if p >= wm.d.len() {
-                    continue;
-                }
-                if !(wm.d[p] > 0.0) || !v.is_finite() {
-                    continue;
-                }
-                let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
-                    continue;
-                };
-                let (qy, qx) = (q / ow, q % ow);
-                if qy % WINSOR_ST != 0 || qx % WINSOR_ST != 0 {
-                    continue;
-                }
-                let a = anchor.d[q];
-                if !a.is_finite() {
-                    continue;
-                }
-                let d = (v - a).abs();
-                if !d.is_finite() {
-                    continue;
-                }
-                let bi = (qy / REJ_BLOCK) * bw + qx / REJ_BLOCK;
-                bsum[bi] += d.min(lim[bi]) as f64;
-                bcnt[bi] += 1;
-            }
+    for (ps, pn) in bparts {
+        for b in 0..bw * bh {
+            bsum[b] += ps[b];
+            bcnt[b] += pn[b];
         }
     }
 
@@ -270,7 +349,7 @@ pub fn winsor_block_scale(
             for y in by * REJ_BLOCK..y1 {
                 let row = y * ow;
                 for x in bx * REJ_BLOCK..x1 {
-                    if cnt[row + x] > 0 {
+                    if hit[(row + x) >> 3] & (1u8 << ((row + x) & 7)) != 0 {
                         out.d[row + x] = v;
                     }
                 }
@@ -428,75 +507,112 @@ pub fn canvas_reject(
 
     // Pass 1: how many samples land on each output pixel, and how many of them
     // the rule would drop.  Needed for the column gate and the rescue.
-    let mut ncov = vec![0u32; npx];
-    let mut nbad = vec![0u32; npx];
-    for (i, f) in frames.iter().enumerate() {
-        let sim = &sims[i];
-        let th = sim.theta.to_radians();
-        let (ct, st) = (th.cos(), th.sin());
-        let w = f.w;
-        for y in 0..f.h {
-            let yc = y as f32 + 0.5;
-            for x in 0..w {
-                // 边界守卫（同 winsor）：权重图比帧短时按「无样本」处理
-                if y * w + x >= wts[i].d.len() {
-                    continue;
-                }
-                let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
-                    continue;
-                };
-                if wts[i].d[y * w + x] <= 0.0 {
-                    continue;
-                }
-                ncov[q] += 1;
-                let t = thresh(rule, m, y, x, q);
-                if t.is_finite() && (f.d[y * w + x] - rule.anchor.d[q]).abs() > t {
-                    nbad[q] += 1;
+    // Pass 1 按帧分块并行：每个输出像素的 ncov/nbad 都是整数计数，分块累加后
+    // 逐元素相加与串行完全等价。计数上限是「每帧落点数 × 帧数」（s=2 非 CFA 时
+    // 每像素每帧 ≤4 个源像素），u16 足够；分块用 u16 才把并行副本压在 6×97 MB。
+    let nchunk_r = frames
+        .len()
+        .div_ceil(64)
+        .clamp(1, rayon::current_num_threads().max(1))
+        .min(6);
+    let per_r = frames.len().div_ceil(nchunk_r).max(1);
+    let rparts: Vec<(Vec<u16>, Vec<u16>)> = (0..nchunk_r)
+        .into_par_iter()
+        .map(|c| {
+            let i0 = c * per_r;
+            let i1 = ((c + 1) * per_r).min(frames.len());
+            let mut ncov = vec![0u16; npx];
+            let mut nbad = vec![0u16; npx];
+            for i in i0..i1 {
+                let sim = &sims[i];
+                let th = sim.theta.to_radians();
+                let (ct, st) = (th.cos(), th.sin());
+                let f = &frames[i];
+                let w = f.w;
+                let wm = &wts[i];
+                for y in 0..f.h {
+                    let yc = y as f32 + 0.5;
+                    for x in 0..w {
+                        // 边界守卫（同 winsor）：权重图比帧短时按「无样本」处理
+                        let p = y * w + x;
+                        if p >= wm.d.len() {
+                            continue;
+                        }
+                        let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                            continue;
+                        };
+                        if wm.d[p] <= 0.0 {
+                            continue;
+                        }
+                        ncov[q] = ncov[q].saturating_add(1);
+                        let t = thresh(rule, m, y, x, q);
+                        if t.is_finite() && (f.d[p] - rule.anchor.d[q]).abs() > t {
+                            nbad[q] = nbad[q].saturating_add(1);
+                        }
+                    }
                 }
             }
+            (ncov, nbad)
+        })
+        .collect();
+    let mut ncov = vec![0u32; npx];
+    let mut nbad = vec![0u32; npx];
+    for (pc, pb) in rparts {
+        for q in 0..npx {
+            ncov[q] += pc[q] as u32;
+            nbad[q] += pb[q] as u32;
         }
     }
 
     // Pass 2: apply, with Python's column gate (`bad &= nbad - expected <= max(1, gate*n)`)
     // and its rescue (a pixel never loses every sample).
-    let mut dropped = 0u64;
-    let mut total = 0u64;
-    for (i, f) in frames.iter().enumerate() {
-        let sim = &sims[i];
-        let th = sim.theta.to_radians();
-        let (ct, st) = (th.cos(), th.sin());
-        let w = f.w;
-        let wm = &mut wts[i];
-        for y in 0..f.h {
-            let yc = y as f32 + 0.5;
-            for x in 0..w {
-                let p = y * w + x;
-                // 同 winsor 的边界守卫：权重图比帧短时按「无权重」处理。
-                if p >= wm.d.len() {
-                    continue;
-                }
-                let wt = wm.d[p];
-                if wt <= 0.0 {
-                    continue;
-                }
-                total += 1;
-                let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
-                    continue;
-                };
-                let t = thresh(rule, m, y, x, q);
-                if !t.is_finite() || (f.d[p] - rule.anchor.d[q]).abs() <= t {
-                    continue;
-                }
-                let nb = nbad[q] as f32;
-                let nc = ncov[q] as f32;
-                let gate_ok = nb - expected <= (rule.gate * nc as f32).max(1.0);
-                if gate_ok && nb < nc {
-                    wm.d[p] = 0.0;
-                    dropped += 1;
+    // Pass 2 只写各帧自己的权重平面，读 ncov/nbad（只读），所以按帧并行是
+    // 无锁的、且与串行逐样本同判据（同一个 q、同一个 thresh、同一个 gate）。
+    let (dropped, total) = wts
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, wm)| {
+            let mut dropped = 0u64;
+            let mut total = 0u64;
+            let Some(f) = frames.get(i) else {
+                return (dropped, total);
+            };
+            let sim = &sims[i];
+            let th = sim.theta.to_radians();
+            let (ct, st) = (th.cos(), th.sin());
+            let w = f.w;
+            for y in 0..f.h {
+                let yc = y as f32 + 0.5;
+                for x in 0..w {
+                    let p = y * w + x;
+                    // 同 winsor 的边界守卫：权重图比帧短时按「无权重」处理。
+                    if p >= wm.d.len() {
+                        continue;
+                    }
+                    let wt = wm.d[p];
+                    if wt <= 0.0 {
+                        continue;
+                    }
+                    total += 1;
+                    let Some(q) = cell_of(sim, &plan, ct, st, x as f32 + 0.5, yc) else {
+                        continue;
+                    };
+                    let t = thresh(rule, m, y, x, q);
+                    if !t.is_finite() || (f.d[p] - rule.anchor.d[q]).abs() <= t {
+                        continue;
+                    }
+                    let nb = nbad[q] as f32;
+                    let nc = ncov[q] as f32;
+                    let gate_ok = nb - expected <= (rule.gate * nc as f32).max(1.0);
+                    if gate_ok && nb < nc {
+                        wm.d[p] = 0.0;
+                        dropped += 1;
+                    }
                 }
             }
-        }
-    }
+            (dropped, total)
+        })
+        .reduce(|| (0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
     if total == 0 {
         return 0.0;
     }

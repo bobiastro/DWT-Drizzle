@@ -425,6 +425,13 @@ pub struct FramePlace<'a> {
     pub theta: f32,
     pub k: f32,
     pub w: &'a [f32],
+    /// 覆盖值的来源平面：`None` 表示用 `img.d`，`Some(s)` 表示用 `s`（与 `w` 同长）。
+    ///
+    /// 用途是 `Σw²` 辅助累加器：它的「像」就是权重平面本身，权重也是那张平面，
+    /// 于是 `num += w²a`、`den += w a`。没有这个字段就得为每帧再造一份
+    /// `Img::from_vec(cw, ch, wts[i].d.clone())`（393 帧 × 24 MB ≈ 9.5 GB 的
+    /// 逐帧拷贝，实测是叠加段里最纯的浪费），而且那份拷贝让逐帧循环没法整栈并行。
+    pub vsrc: Option<&'a [f32]>,
     /// CFA sampling: `(mask, oy parity, ox parity)`.
     pub cfa: Option<(&'a [[bool; 2]; 2], usize, usize)>,
 }
@@ -457,7 +464,7 @@ fn scatter(
     let drop = Drop { ux, uy, ct: th.cos(), st: th.sin(), k, fp: 0.5 * acc.plan.s * pixfrac };
     let plan = acc.plan;
     let Acc { num, den, cov, seen, .. } = acc;
-    scatter_band(num, den, cov, seen, epoch, &plan, 0, plan.h, frame, &drop, wmap, cfa);
+    scatter_band(num, den, cov, seen, epoch, &plan, 0, plan.h, frame, &drop, wmap, None, cfa);
 }
 
 /// Scatter every frame into `acc`, in parallel over disjoint bands of *output*
@@ -507,6 +514,7 @@ pub fn drizzle_add_many(acc: &mut Acc, frames: &[FramePlace<'_>], pixfrac: f32) 
                     f.img,
                     &drop,
                     f.w,
+                    f.vsrc,
                     f.cfa,
                 );
             }
@@ -529,6 +537,7 @@ fn scatter_band(
     frame: &Img,
     d: &Drop,
     wmap: &[f32],
+    vsrc: Option<&[f32]>,
     cfa: Option<(&[[bool; 2]; 2], usize, usize)>,
 ) {
     let ow = plan.w as i64;
@@ -580,7 +589,11 @@ fn scatter_band(
             if !(wt > 0.0) {
                 continue;
             }
-            let v = frame.d[y * fw + x] * wt;
+            let raw = match vsrc {
+                Some(s) => s[y * fw + x],
+                None => frame.d[y * fw + x],
+            };
+            let v = raw * wt;
             for oy_i in y0..y1 {
                 let wy = overlap(fp, oy_i as f32 + 0.5 - cy);
                 if wy <= 0.0 {

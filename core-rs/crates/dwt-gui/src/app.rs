@@ -91,6 +91,11 @@ const DUMP_SETTLE_FRAMES: u32 = 3;
 /// 兜底：超过这个时间还没截完就直接失败退出，避免挂死。
 const DUMP_DEADLINE: Duration = Duration::from_secs(60);
 
+/// 日志环形缓冲上限（行）。超出只丢最旧，已丢弃行数在标题栏常显。
+const LOG_MAX: usize = 20000;
+/// 日志区每行高度（像素）。用定高虚拟化滚动，20000 行也不卡。
+const LOG_ROW_H: f32 = 16.0;
+
 static DUMP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// 解析 `--dump-pages <DIR>` / `--dump-pages=<DIR>`；不认识的其他参数原样忽略。
@@ -165,6 +170,14 @@ pub struct DrizzleApp {
     log: Vec<LogLine>,
     log_file: Option<File>,
     log_path: Option<PathBuf>,
+    /// 环形缓冲已丢弃的最旧行数（累计）。
+    log_dropped: usize,
+    /// 是否自动跟随到底部；用户手动上滚即自动置 false。
+    log_follow: bool,
+    /// 三个自动填充项被手工改过吗（改过就不再被扫描覆盖）。
+    grid_manual: bool,
+    xdrz_manual: bool,
+    cfa_ref_manual: bool,
     state: String,
     run_started: Option<Instant>,
     elapsed: Duration,
@@ -231,6 +244,11 @@ impl DrizzleApp {
             log: Vec::new(),
             log_file: None,
             log_path: None,
+            log_dropped: 0,
+            log_follow: true,
+            grid_manual: false,
+            xdrz_manual: false,
+            cfa_ref_manual: false,
             state: "空闲".into(),
             run_started: None,
             elapsed: Duration::ZERO,
@@ -273,7 +291,54 @@ impl DrizzleApp {
             text: format!("设置文件：{}", Params::config_path().display()),
             kind: LogKind::Dim,
         });
+        if app.dump.is_some() {
+            // 自证模式：先载入最近一份真实运行日志，让截图里能看见全量历史、
+            // 滚动条与「已丢弃最早 N 行」提示；再跑一次扫描把三件套自动填上。
+            app.seed_dump_log();
+            if app.params.frame.trim().is_empty() {
+                app.scan_channels();
+            }
+        }
         app
+    }
+
+    /// `--dump-pages` 专用：把输出目录里最近一份真实日志读进环形缓冲。
+    fn seed_dump_log(&mut self) {
+        let out = PathBuf::from(self.params.out.trim());
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        if let Ok(rd) = std::fs::read_dir(&out) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let p = e.path();
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                if !name.contains("叠加日志") || !name.ends_with(".txt") {
+                    continue;
+                }
+                if let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()) {
+                    if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+                        best = Some((t, p));
+                    }
+                }
+            }
+        }
+        let Some((_, path)) = best else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let lines: Vec<&str> = text.lines().collect();
+        let skip = lines.len().saturating_sub(LOG_MAX);
+        for l in &lines[skip..] {
+            self.log.push(LogLine { text: (*l).to_string(), kind: LogKind::Normal });
+        }
+        self.log_dropped = skip;
+        // 停在历史中间（不是底部），截图里滚动条滑块便不在最下方。
+        self.log_follow = false;
+        self.log_path = Some(path.clone());
+        self.push(
+            format!(
+                "[界面] 自证模式：载入 {} 行日志历史（{}）",
+                lines.len() - skip,
+                path.display()
+            ),
+            LogKind::Dim,
+        );
     }
 
     fn push(&mut self, text: impl Into<String>, kind: LogKind) {
@@ -283,8 +348,12 @@ impl DrizzleApp {
             let _ = f.flush();
         }
         self.log.push(LogLine { text, kind });
-        if self.log.len() > 5000 {
-            self.log.drain(0..1000);
+        // 环形缓冲：只丢最旧，保留最近 `LOG_MAX` 行；丢弃数量单独计数并提示，
+        // 不把“丢了多少行”混进日志正文（那会污染真实输出）。
+        if self.log.len() > LOG_MAX {
+            let drop_n = self.log.len() - LOG_MAX;
+            self.log.drain(0..drop_n);
+            self.log_dropped += drop_n;
         }
     }
 
@@ -388,6 +457,8 @@ impl DrizzleApp {
             );
         }
         self.log.clear();
+        self.log_dropped = 0;
+        self.log_follow = true;
         self.open_log_file();
         self.push(format!("DWT · Drizzle {} 叠加开始", license::VERSION), LogKind::Ok);
         self.push(
@@ -488,6 +559,22 @@ impl DrizzleApp {
                     job.image_path, job.width, job.height, job.elapsed_secs
                 );
                 self.push(out_line, LogKind::Ok);
+                // 界面显示的「输出网格」必须等于实际成品尺寸：写一个数就得出来同一个数。
+                let actual = format!("{}×{}", job.width, job.height);
+                if self.params.frame.trim() != actual {
+                    if self.grid_manual {
+                        self.push(
+                            format!(
+                                "[网格] 手填输出网格 {} 与实际成品 {actual} 不一致",
+                                self.params.frame.trim()
+                            ),
+                            LogKind::Warn,
+                        );
+                    } else {
+                        self.push(format!("[网格] 输出网格已校正为实际成品 {actual}"), LogKind::Dim);
+                        self.params.frame = actual;
+                    }
+                }
             }
             Err(e) => {
                 if e.contains("取消") {
@@ -527,8 +614,11 @@ impl DrizzleApp {
             return;
         }
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+        let mut first_for: BTreeMap<String, PathBuf> = BTreeMap::new();
         for p in files {
-            *groups.entry(filter_of(&p).unwrap_or_else(|| "UNKNOWN".into())).or_insert(0) += 1;
+            let f = filter_of(&p).unwrap_or_else(|| "UNKNOWN".into());
+            *groups.entry(f.clone()).or_insert(0) += 1;
+            first_for.entry(f).or_insert(p);
         }
         self.channels = groups.into_iter().collect();
         self.channels.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -546,6 +636,110 @@ impl DrizzleApp {
                 .join(" ")
         );
         self.push(scan_line, LogKind::Ok);
+        self.autofill_from_scan(&root, &first_for);
+    }
+
+    /// 扫描通道后自动填充三件套：输出网格 / 几何目录 / 彩机参考目录。
+    ///
+    /// 规则：手工改过的值不覆盖，**除非**当前为空（空 = 恢复自动）。
+    fn autofill_from_scan(&mut self, root: &Path, first_for: &BTreeMap<String, PathBuf>) {
+        // ① 输出网格 = 最大通道首帧尺寸 × drizzle 倍率（未开 drizzle 即 1×）。
+        let base = self
+            .channels
+            .first()
+            .and_then(|(name, _)| first_for.get(name))
+            .cloned();
+        if let Some(p) = base {
+            if let Some((w, h)) = dwt_backend::probe_dims(&p) {
+                let mult = if self.params.drizzle {
+                    self.params.scale.trim().parse::<f32>().unwrap_or(2.0)
+                } else {
+                    1.0
+                };
+                let nw = ((w as f32) * mult).round() as usize;
+                let nh = ((h as f32) * mult).round() as usize;
+                let grid = format!("{nw}×{nh}");
+                if self.params.frame.trim().is_empty() || !self.grid_manual {
+                    if self.params.frame != grid {
+                        self.params.frame = grid.clone();
+                        self.push(
+                            format!("[网格] 自动推断输出网格 {grid}（素材 {w}×{h} × {mult}）"),
+                            LogKind::Ok,
+                        );
+                    }
+                } else {
+                    self.push(
+                        format!(
+                            "[网格] 保留手填输出网格 {}（自动值 {grid}）",
+                            self.params.frame.trim()
+                        ),
+                        LogKind::Dim,
+                    );
+                }
+            } else {
+                self.push(
+                    format!("[网格] 读不到首帧尺寸，输出网格保持 {}", self.params.frame.trim()),
+                    LogKind::Warn,
+                );
+            }
+        }
+
+        // ② 几何目录：与后端同一条自动发现（`feat::find_xdrz_dir`）。
+        match dwt_backend::find_xdrz_dir(root) {
+            Some(d) => {
+                let s = d.display().to_string();
+                if self.params.xdrz.trim().is_empty() || !self.xdrz_manual {
+                    if self.params.xdrz != s {
+                        self.params.xdrz = s.clone();
+                        self.push(format!("[几何] 自动加载 {s}"), LogKind::Ok);
+                    }
+                } else {
+                    self.push(
+                        format!(
+                            "[几何] 保留手填几何目录 {}（自动探测 {s}）",
+                            self.params.xdrz.trim()
+                        ),
+                        LogKind::Dim,
+                    );
+                }
+            }
+            None => {
+                if self.params.xdrz.trim().is_empty() {
+                    self.push("[几何] 未找到 .xdrz 目录，留空走自动发现", LogKind::Dim);
+                }
+            }
+        }
+
+        // ③ 彩机参考目录：同目录有 masterLight*/PWS_* 参考就填素材目录本身。
+        let hit = std::fs::read_dir(root).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok()).find_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                let l = n.to_ascii_lowercase();
+                (l.starts_with("masterlight") || l.starts_with("pws_")).then_some(n)
+            })
+        });
+        match hit {
+            Some(name) => {
+                let s = root.display().to_string();
+                if self.params.cfa_ref.trim().is_empty() || !self.cfa_ref_manual {
+                    if self.params.cfa_ref != s {
+                        self.params.cfa_ref = s.clone();
+                        self.push(
+                            format!("[彩机] 自动加载参考目录 {s}（命中 {name}）"),
+                            LogKind::Ok,
+                        );
+                    }
+                }
+            }
+            None => {
+                if self.params.cfa_ref.trim().is_empty() {
+                    self.push(
+                        "[彩机] 同目录无 masterLight*/PWS_* 参考，彩机参考目录留空",
+                        LogKind::Dim,
+                    );
+                }
+            }
+        }
     }
 
     fn load_maps(&mut self, ctx: &egui::Context) {
@@ -721,8 +915,10 @@ impl DrizzleApp {
                         );
                     }
                     ui.add_space(8.0);
+                    // 阶段加权：读帧/配准/权重+排异/累加/写出 成本差很大，
+                    // 线性“第几帧”会让进度条长时间黏在低处。
                     let frac = if running {
-                        self.progress.as_ref().map(|p| p.fraction()).unwrap_or(0.35)
+                        self.progress.as_ref().map(|p| p.weighted_fraction()).unwrap_or(0.35)
                     } else if self.state == "完成" {
                         1.0
                     } else {
@@ -896,6 +1092,133 @@ impl DrizzleApp {
             }
         }
 
+        // ---- 输出与几何（扫描时自动填充，可手改）-----------------------------
+        theme::card(ui, "输出与几何（扫描通道时自动填充）", |ui| {
+            theme::hint(
+                ui,
+                "点「扫描通道」会按 素材尺寸 × drizzle 倍率 推断输出网格，并按 WBPP 的摆放自动找几何目录与彩机参考目录。手改过的项不再被扫描覆盖（清空后恢复自动）。",
+            );
+            ui.add_space(4.0);
+            let f0 = self.params.frame.clone();
+            theme::path_row(
+                ui,
+                "输出网格",
+                &mut self.params.frame,
+                "成品宽×高，如 5516×4408；扫描时自动填成 素材尺寸×倍率",
+                false,
+            );
+            if self.params.frame != f0 {
+                self.grid_manual = true;
+            }
+            // 彩色路径的参考 master（`--frame`/`canvas_from`）。老配置把路径写在
+            // 「输出网格」里，载入时已搬到这一格，尺寸才有地方显示。
+            theme::path_row(
+                ui,
+                "参考 master",
+                &mut self.params.frame_master,
+                "彩色输出网格的来源文件（可留空）；留空时彩色路径按素材自动定网格",
+                false,
+            );
+            let x0 = self.params.xdrz.clone();
+            theme::path_row(
+                ui,
+                "几何目录",
+                &mut self.params.xdrz,
+                "WBPP 的 .xdrz 目录；扫描时自动探测并填，命中会打「[几何] 自动加载」",
+                true,
+            );
+            if self.params.xdrz != x0 {
+                self.xdrz_manual = true;
+            }
+            let c0 = self.params.cfa_ref.clone();
+            theme::path_row(
+                ui,
+                "彩机参考目录",
+                &mut self.params.cfa_ref,
+                "同目录存在 masterLight* / PWS_* 参考时自动填；找不到就留空",
+                true,
+            );
+            if self.params.cfa_ref != c0 {
+                self.cfa_ref_manual = true;
+            }
+        });
+
+        let mut clear = false;
+        theme::card(ui, "日志", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("实时输出").size(11.0).color(theme::FG2));
+                let mut tip = format!("共 {} 行", self.log.len());
+                if self.log_dropped > 0 {
+                    tip.push_str(&format!(
+                        " · 已丢弃最早 {} 行（环形缓冲上限 {} 行）",
+                        self.log_dropped, LOG_MAX
+                    ));
+                }
+                theme::hint(ui, &tip);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("清屏").clicked() {
+                        clear = true;
+                    }
+                    if ui.button("跳到最新").clicked() {
+                        self.log_follow = true;
+                    }
+                    let mut follow = self.log_follow;
+                    if ui.add(egui::Checkbox::new(&mut follow, "自动跟随")).changed() {
+                        self.log_follow = follow;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(theme::LOG_BG)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // 滚动条加粗并显示轨道：20000 行历史一眼可见「能滚、能拖」。
+                    ui.style_mut().spacing.scroll.bar_width = 14.0;
+                    ui.style_mut().spacing.scroll.floating = false;
+                    // 定高虚拟化滚动：20000 行也只渲染视口内的那几十行，
+                    // 滚动条常显（AlwaysVisible），滚轮与拖动条都能翻全量历史。
+                    let out = egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .min_scrolled_height(200.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(self.log_follow)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .show_rows(ui, LOG_ROW_H, self.log.len(), |ui, range| {
+                            for i in range {
+                                let line = &self.log[i];
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&line.text)
+                                            .font(FontId::monospace(12.0))
+                                            .color(line.color()),
+                                    )
+                                    .selectable(true)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        });
+                    // 用户往上滚（离开底部超过 4px）就暂停跟随；拖回底部自动恢复。
+                    let gap = (out.content_size.y - out.inner_rect.height() - out.state.offset.y).max(0.0);
+                    if gap > 4.0 {
+                        self.log_follow = false;
+                    } else if !self.log_follow && gap <= 4.0 && out.content_size.y > out.inner_rect.height() {
+                        self.log_follow = true;
+                    }
+                });
+            if let Some(p) = &self.log_path {
+                theme::hint(ui, &format!("日志文件：{}", p.display()));
+            }
+        });
+        if clear {
+            self.log.clear();
+            self.log_dropped = 0;
+            self.log_follow = true;
+            self.push("[界面] 日志已清屏。", LogKind::Dim);
+        }
+
         theme::card(ui, "叠加参数", |ui| {
             ui.columns(4, |cols| {
                 let fields: [(&str, &str, &mut String); 4] = [
@@ -946,51 +1269,7 @@ impl DrizzleApp {
             });
         });
 
-        let mut clear = false;
-        theme::card(ui, "日志", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("实时输出").size(11.0).color(theme::FG2));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("清屏").clicked() {
-                        clear = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(theme::LOG_BG)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height(140.0);
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .max_height(160.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            for line in &self.log {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&line.text)
-                                            .font(FontId::monospace(12.0))
-                                            .color(line.color()),
-                                    )
-                                    .selectable(true)
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            }
-                        });
-                });
-            if let Some(p) = &self.log_path {
-                theme::hint(ui, &format!("日志文件：{}", p.display()));
-            }
-        });
-        if clear {
-            self.log.clear();
-            self.push("[界面] 日志已清屏。", LogKind::Dim);
-        }
+
     }
 
     fn advanced_page(&mut self, ui: &mut Ui) {
@@ -1011,7 +1290,6 @@ impl DrizzleApp {
             theme::path_row(ui, "帧缓存目录", &mut self.params.frames_dir, "可选：已归一化帧缓存目录（调参落盘用）", true);
             theme::check_row(ui, "保留帧缓存", &mut self.params.keep_frames, "调参时保留中间帧");
             theme::text_row(ui, "参考像帧数", &mut self.params.ref_k, "0 = 自动（取最锐的 8 帧）");
-            theme::path_row(ui, "几何目录", &mut self.params.xdrz, "WBPP 的 .xdrz 目录；留空 = 自动（素材目录或其上一级的 registered/、xdrz/、logs/）", true);
             theme::path_row(ui, "裁切参考", &mut self.params.match_path, "可选：裁切参考 XISF（头部与朝向照抄它）", false);
             ui.add_space(4.0);
             theme::unsupported_choice(
@@ -1081,7 +1359,6 @@ impl DrizzleApp {
                         "自动判断通常最好",
                     );
                     theme::text_row(ui, "并行进程", &mut self.params.jobs, "0 = 自动（CPU 核数）");
-                    theme::path_row(ui, "彩机参考目录", &mut self.params.cfa_ref, "彩机各通道配准参考目录（可选）", true);
                     theme::choice_row(
                         ui,
                         "真 CFA 采样",
@@ -1137,7 +1414,6 @@ impl DrizzleApp {
                     theme::text_row(ui, "排异 κ（高级）", &mut self.params.rej_k, "3.5σ，越大越保守");
                     theme::text_row(ui, "清晰度 A（高级）", &mut self.params.a, "与常用页同步");
                     theme::text_row(ui, "星点数（高级）", &mut self.params.n_star, "与常用页同步");
-                    theme::path_row(ui, "输出网格", &mut self.params.frame, "填 master：成品宽高/朝向与它一致", false);
             }
         });
     }

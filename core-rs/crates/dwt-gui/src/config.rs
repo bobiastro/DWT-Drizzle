@@ -32,7 +32,12 @@ pub struct Params {
     pub flux_pow: String,
     pub crop_cover: String,
     pub bg_r: String,
+    /// 「输出网格」：成品尺寸文本（`5516×4408`），扫描通道时按素材尺寸 × drizzle
+    /// 倍率自动推断，跑完由实际成品回写。
     pub frame: String,
+    /// 彩色路径的参考 master（`--frame` → `canvas_from`）。老配置把 master 路径
+    /// 直接写在 `frame` 里，载入时搬到这里，输出网格才有位置显示尺寸。
+    pub frame_master: String,
     pub gpu: String,
     pub tune_a: String,
     pub native_1x: bool,
@@ -106,6 +111,7 @@ impl Default for Params {
             crop_cover: "0.9".into(),
             bg_r: "0".into(),
             frame: String::new(),
+            frame_master: String::new(),
             gpu: "auto".into(),
             tune_a: "10,14,20".into(),
             native_1x: false,
@@ -155,6 +161,37 @@ impl Default for Params {
     }
 }
 
+/// 「输出网格」字段里是路径（彩色 master）还是尺寸文本？
+pub fn looks_like_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains('\\')
+        || t.contains('/')
+        || t.contains(':')
+        || t.ends_with(".xisf")
+        || t.ends_with(".XISF")
+        || t.ends_with(".fit")
+        || t.ends_with(".fits")
+}
+
+/// 解析 `5516×4408` / `5516x4408` / `5516X4408` / `5516*4408` → `(5516, 4408)`。
+pub fn parse_grid(s: &str) -> Option<(usize, usize)> {
+    let t = s.trim();
+    let low = t.to_ascii_lowercase();
+    for sep in ['×', 'x', '*', '╳'] {
+        if let Some((a, b)) = low.split_once(sep) {
+            let w: usize = a.trim().parse().ok()?;
+            let h: usize = b.trim().parse().ok()?;
+            if w >= 16 && h >= 16 {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
 impl Params {
     pub fn config_path() -> PathBuf {
         if let Ok(p) = std::env::var("DWT_CONFIG") {
@@ -201,6 +238,12 @@ impl Params {
         let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut p = Self::default();
         p.apply_table(&table);
+        // 老配置把 master 路径写在 `frame`（输出网格）里：搬到 `frame_master`，
+        // 让输出网格空出来显示尺寸，彩色路径也不会丢参考。
+        if looks_like_path(&p.frame) && p.frame_master.trim().is_empty() {
+            p.frame_master = p.frame.trim().to_string();
+            p.frame = String::new();
+        }
         Ok(p)
     }
 
@@ -220,7 +263,7 @@ impl Params {
                 None => d,
             }
         };
-        let str_fields: [(&str, &mut String); 49] = [
+        let str_fields: [(&str, &mut String); 50] = [
             ("photos", &mut self.photos),
             ("out", &mut self.out),
             ("tag", &mut self.tag),
@@ -242,6 +285,7 @@ impl Params {
             ("crop_cover", &mut self.crop_cover),
             ("bg_r", &mut self.bg_r),
             ("frame", &mut self.frame),
+            ("frame_master", &mut self.frame_master),
             ("gpu", &mut self.gpu),
             ("tune_a", &mut self.tune_a),
             ("cache_dir", &mut self.cache_dir),
@@ -341,6 +385,7 @@ impl Params {
         put_s("crop_cover", &self.crop_cover);
         put_s("bg_r", &self.bg_r);
         put_s("frame", &self.frame);
+        put_s("frame_master", &self.frame_master);
         put_s("gpu", &self.gpu);
         put_s("tune_a", &self.tune_a);
         put_s("cache_dir", &self.cache_dir);
@@ -419,7 +464,13 @@ impl Params {
         c.flux_pow = f32v(&self.flux_pow, "吞吐权重")?;
         c.fwhm_search = usizev(&self.fwhm_search, 32);
         c.gpu = self.gpu.clone();
-        c.frame = self.frame.clone();
+        // 只有路径形态的值才是彩色路径的 `canvas_from`；`5516×4408` 这种尺寸文本
+        // 是界面显示值，不能当路径喂给后端（单色管线本来也不消费它）。
+        c.frame = if looks_like_path(&self.frame) {
+            self.frame.trim().to_string()
+        } else {
+            self.frame_master.trim().to_string()
+        };
         c.crop_cover = f32v(&self.crop_cover, "自动裁边")?;
         c.native_1x = self.native_1x;
         c.bgdeg = i32v(&self.bgdeg, 1);

@@ -3332,6 +3332,7 @@ fn run_pipeline(    a: &Args,
                         theta: s.theta,
                         k: s.k,
                         w: &ones,
+                        vsrc: None,
                         cfa: None,
                     })
                     .collect();
@@ -3468,6 +3469,7 @@ fn run_pipeline(    a: &Args,
                     theta: s.theta,
                     k: s.k,
                     w: &wts[i].d,
+                    vsrc: None,
                     cfa: cfa_mask.as_ref().map(|m| (m, y0 % 2, x0 % 2)),
                 }
             })

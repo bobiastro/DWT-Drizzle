@@ -27,6 +27,31 @@ use dwt_rs::xisf::{self, OutMeta, PwsDiag};
 /// Reference exposure used by the Python pipeline.
 const EXPTIME_REF: f32 = 300.0;
 
+/// 分段计时：每次 `lap` 记下自上一次 `lap` 以来的墙钟时间，任务结束打印
+/// `[耗时] 阶段 秒 占比`。仅用于观测，不参与任何数值路径。
+struct StageClock {
+    t: Instant,
+    rows: Vec<(&'static str, f64)>,
+}
+
+impl StageClock {
+    fn new() -> Self {
+        Self { t: Instant::now(), rows: Vec::new() }
+    }
+    fn lap(&mut self, name: &'static str) {
+        let e = self.t.elapsed().as_secs_f64();
+        self.rows.push((name, e));
+        self.t = Instant::now();
+    }
+    fn report(&self, log: &dyn Fn(&str)) {
+        let tot: f64 = self.rows.iter().map(|r| r.1).sum::<f64>().max(1e-9);
+        log(&format!("[耗时] 分段明细（合计 {tot:.1}s）"));
+        for (n, s) in &self.rows {
+            log(&format!("[耗时] {:>12} {:8.1}s {:5.1}%", n, s, 100.0 * s / tot));
+        }
+    }
+}
+
 /// Everything the GUI needs to describe a stack run.  Field names are kept in
 /// the same spelling as `core/pws_params.py` so settings can be exchanged with
 /// the Python front end.
@@ -197,6 +222,44 @@ impl JobProgress {
             (self.current as f32 / self.total as f32).clamp(0.0, 1.0)
         }
     }
+
+    /// 阶段加权进度。
+    ///
+    /// 各阶段成本差别很大（排异/叠加远重于读帧），线性 `current/total` 会让
+    /// 进度条长时间停在 40% 再猛冲。这里给每个阶段一个固定的百分比区间：
+    /// 读帧 10% / 配准（含拖尾·星表·清晰度）25% / 权重+排异 45% /
+    /// 累加 15% / 写出 5%，阶段内部再按 `current/total` 展开。
+    pub fn weighted_fraction(&self) -> f32 {
+        let (base, span) = stage_span(&self.stage);
+        (base + span * self.fraction()).clamp(0.0, 1.0)
+    }
+}
+
+/// 阶段在总进度条上的区间 `(起点, 跨度)`，见 [`JobProgress::weighted_fraction`]。
+pub fn stage_span(stage: &str) -> (f32, f32) {
+    match stage {
+        "读取素材" => (0.00, 0.05),
+        "归一化" => (0.05, 0.05),
+        "拖尾" => (0.10, 0.02),
+        "星表" => (0.12, 0.02),
+        "清晰度" => (0.14, 0.02),
+        "配准" => (0.16, 0.19),
+        "R 场" => (0.35, 0.01),
+        "分块清晰度" => (0.36, 0.01),
+        "调参 k/n" => (0.16, 0.19),
+        "权重" => (0.37, 0.05),
+        "叠加" | "彩机通道叠加" => (0.42, 0.55),
+        "写出" => (0.97, 0.03),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// 读一帧的像素尺寸 `(宽, 高)`，给 GUI「输出网格」自动填充用。
+///
+/// 只读一帧，代价是一次 XISF 解码（几十毫秒量级），换来界面显示的数字
+/// 与真实成品尺寸严格一致。
+pub fn probe_dims(path: &Path) -> Option<(usize, usize)> {
+    dwt_rs::xisf::read_xisf(path).ok().map(|(_meta, img)| (img.w, img.h))
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +352,7 @@ pub fn run_job_with_progress(
     check_cancel(cancel)?;
     let total = selected.len() + 12;
     progress(JobProgress { stage: "读取素材".into(), current: 0, total });
+    let mut clk = StageClock::new();
 
     // First pass: dimensions and exposure time.  Cropping happens below.
     let mut dims: Option<(usize, usize)> = None;
@@ -330,6 +394,7 @@ pub fn run_job_with_progress(
     }
     let (w0, h0) = dims.ok_or("没有可用帧")?;
     log(&format!("[读数] {} 帧，{}×{}，曝光中位 {:.1}s", selected.len(), w0, h0, median_f64(&exps)));
+    clk.lap("读帧:表头");
 
     // Crop centre is measured on a sparse subset of the original frames.
     let (cw, ch, cx, cy) = if cfg.crop > 0 {
@@ -389,6 +454,8 @@ pub fn run_job_with_progress(
             total: total + selected.len(),
         });
     }
+
+    clk.lap("读帧:解码+归一");
 
     // ---- 天空基准：把每帧的 pedestal 拉到「最接近中位天光的那一帧」 ----
     // 与 CLI 的 `[天]` 一步等价（`crates/dwt-rs/src/main.rs`:1352-1366）：
@@ -455,6 +522,8 @@ pub fn run_job_with_progress(
         }
     }
 
+    clk.lap("背景");
+
     // ---- 卫星拖尾：整帧剔除（Python `core/pws.py`:3460-3488；CLI 同款）----
     // 放在逐帧 FWHM 统计之前：命中帧不进 fmed/C、不进权重表，也不参与配准与
     // 叠加。不能只降权——`strip_weights` 逐像素归一 mean_i(W)=1，某个画布像素
@@ -497,6 +566,8 @@ pub fn run_job_with_progress(
         }
     }
 
+    clk.lap("拖尾");
+
     // Pick the frame with the most detected stars, then measure all frames on
     // that common star table (matching the CLI pipeline).
     let mut best = (0usize, 0usize);
@@ -517,6 +588,8 @@ pub fn run_job_with_progress(
         return Err("检测到的星点太少，无法测 FWHM/配准".into());
     }
     log(&format!("[星表] 参考帧 {probe}，{} 颗星（表 {}）", stars.len(), best.1));
+
+    clk.lap("星表");
 
     // Python 的 `c_star` 只给「逐帧 PSF 探针」抽样（`_cs`），配准仍用整表；
     // CLI 默认 `--c-star 64`（`crates/dwt-rs/src/main.rs`:1483-1486）。用整表
@@ -593,6 +666,8 @@ pub fn run_job_with_progress(
             }
         })
         .collect();
+
+    clk.lap("清晰度");
 
     // Registration (skipped when the caller says the input is already aligned).
     let mut sims = vec![Sim::identity(); frames.len()];
@@ -873,6 +948,8 @@ pub fn run_job_with_progress(
         log("[配准] --aligned：输入已对齐，跳过");
     }
 
+    clk.lap("配准");
+
     // Reference = median of the sharpest frames (8 like the CLI, unless fewer).
     // 参考像帧数（Python `ref_k`，0=自动）：Python 建 R 场参考像取最锐的
     // `k = max(1, min(ref_k or 8, n))` 帧做中值；R/B 通道因只有 1/4 采样由
@@ -946,6 +1023,8 @@ pub fn run_job_with_progress(
         rinfo.sigma_psf, rinfo.win, rinfo.grow_px, rinfo.t_p50, rinfo.t_p90, rinfo.r_mean,
         rinfo.r_gt50 * 100.0
     ));
+
+    clk.lap("R 场");
 
     let out_scale = if cfg.drizzle { cfg.drizzle_scale.max(1.0) } else { 1.0 };
     // Identity 1× stacks use a plain canvas; a similarity plan would add a
@@ -1031,6 +1110,7 @@ pub fn run_job_with_progress(
     );
     let sky_level = image::median_of(&sample_stride(&frames[probe], 4));
     log(&format!("[S] C 权重 A={} B={} κ={} 单帧上限={}", cfg.a, cfg.b, cfg.rej_k, cfg.max_share));
+    clk.lap("权重");
     progress(JobProgress {
         stage: "权重".into(),
         current: selected.len() * 4 + 2,
@@ -1069,6 +1149,7 @@ pub fn run_job_with_progress(
                     theta: s.theta,
                     k: s.k,
                     w: &ones,
+                    vsrc: None,
                     cfa: None,
                 })
                 .collect();
@@ -1097,6 +1178,7 @@ pub fn run_job_with_progress(
                 kclip,
                 100.0 * dwt_rs::drzrej::expected_rate(kclip)
             ));
+            clk.lap("排异:折");
             let rule = dwt_rs::drzrej::CanvasRule {
                 anchor: &anchor,
                 scale: &sc,
@@ -1110,6 +1192,7 @@ pub fn run_job_with_progress(
         } else {
             0.0
         };
+        clk.lap("排异:主");
         // Python `kernel='psfmatch'`：按 PSF 目标把每帧核换成更宽的高斯
         // （drizzle.py:2032-2130 / `_psfmatch_blur`），只在 drizzle 路径生效。
         let pm_frames: Option<Vec<Img>> = if cfg.kernel == "psfmatch" || cfg.kernel == "psf" {
@@ -1121,39 +1204,67 @@ pub fn run_job_with_progress(
         } else {
             None
         };
-        for (i, f) in frames.iter().enumerate() {
+        // 叠加：按输出行带并行（`drizzle_add_many` 的带分解保证每个输出像素
+        // 收到的贡献顺序仍是「帧序 → 源像素行主序」，所以与逐帧串行
+        // `drizzle_add` 逐字节相同）。帧按 BATCH 分组，组间检查取消并报进度，
+        // 停止按钮的响应粒度仍是几秒级。
+        //
+        // `Σw²` 那个累加器过去每帧要 `Img::from_vec(cw, ch, wts[i].d.clone())`
+        // 复制一整帧权重（393 帧 × 24 MB ≈ 9.5 GB 纯拷贝，还逼着循环只能串行）；
+        // 现在用 `FramePlace::vsrc` 直接指向权重平面，值和权重同一张切片。
+        const BATCH: usize = 48;
+        let _ = (cw, ch);
+        for (batch, i0) in (0..frames.len()).step_by(BATCH).enumerate() {
             check_cancel(cancel)?;
-            let f: &Img = match pm_frames.as_ref() {
-                Some(pm) => &pm[i],
-                None => f,
-            };
-            drizzle::drizzle_add(
-                &mut acc,
-                f,
-                sims[i].ux,
-                sims[i].uy,
-                sims[i].theta,
-                sims[i].k,
-                pf_drop,
-                &wts[i].d,
-            );
-            let wimg = Img::from_vec(cw, ch, wts[i].d.clone());
-            drizzle::drizzle_add(
-                &mut sq_acc,
-                &wimg,
-                sims[i].ux,
-                sims[i].uy,
-                sims[i].theta,
-                sims[i].k,
-                pf_drop,
-                &wts[i].d,
-            );
+            let i1 = (i0 + BATCH).min(frames.len());
+            let places: Vec<drizzle::FramePlace<'_>> = (i0..i1)
+                .map(|i| {
+                    let f: &Img = match pm_frames.as_ref() {
+                        Some(pm) => &pm[i],
+                        None => &frames[i],
+                    };
+                    let s = &sims[i];
+                    drizzle::FramePlace {
+                        img: f,
+                        ux: s.ux,
+                        uy: s.uy,
+                        theta: s.theta,
+                        k: s.k,
+                        w: &wts[i].d,
+                        vsrc: None,
+                        cfa: None,
+                    }
+                })
+                .collect();
+            drizzle::drizzle_add_many(&mut acc, &places, pf_drop);
+            let places_sq: Vec<drizzle::FramePlace<'_>> = (i0..i1)
+                .map(|i| {
+                    let f: &Img = match pm_frames.as_ref() {
+                        Some(pm) => &pm[i],
+                        None => &frames[i],
+                    };
+                    let s = &sims[i];
+                    drizzle::FramePlace {
+                        img: f,
+                        ux: s.ux,
+                        uy: s.uy,
+                        theta: s.theta,
+                        k: s.k,
+                        w: &wts[i].d,
+                        vsrc: Some(&wts[i].d),
+                        cfa: None,
+                    }
+                })
+                .collect();
+            drizzle::drizzle_add_many(&mut sq_acc, &places_sq, pf_drop);
             progress(JobProgress {
                 stage: "叠加".into(),
-                current: selected.len() * 5 + i + 1,
+                current: selected.len() * 5 + i1,
                 total: total + selected.len() * 2,
             });
+            let _ = batch;
         }
+        clk.lap("累加");
     } else {
         // 非 drizzle 路径才消费 rej_z（Python pws.py:4834/4867）
         let fsig: Option<&[f32]> = if cfg.rej_z { Some(&frame_sigmas) } else { None };
@@ -1212,9 +1323,24 @@ pub fn run_job_with_progress(
     // like `save_linear_xisf` + `{stem}_autocrop.*` in `core/pws.py`.
     let mut crop: Option<(usize, usize, usize, usize)> = None;
     if cfg.crop_cover > 0.0 && cfg.crop_cover < 1.0 {
-        crop = cropcover::crop_box(&cov, out_img.w, out_img.h, cfg.crop_cover as f64, 3.0)
-            .filter(|b| b.1 - b.0 >= 32 && b.3 - b.2 >= 32);
+        // 2× 及以上：先按倍率抹平覆盖场（详见 `cropcover::crop_box_scaled`），
+        // 否则 drizzle 落点相位的随机针孔会把块投票打成一条横带。
+        crop = cropcover::crop_box_scaled(
+            &cov,
+            out_img.w,
+            out_img.h,
+            cfg.crop_cover as f64,
+            3.0,
+            out_scale as f64,
+        )
+        .filter(|b| b.1 - b.0 >= 32 && b.3 - b.2 >= 32);
     }
+
+    clk.lap("裁剪");
+
+    // 停止按钮：裁剪之后再拦一次——此前的取消都不会留下任何产物文件。
+    check_cancel(cancel)?;
+    progress(JobProgress { stage: "写出".into(), current: 0, total: 1 });
 
     let stem = output_stem(&cfg.tag, &pick);
     let image_path = out_dir.join(format!("{stem}.xisf"));
@@ -1270,6 +1396,8 @@ pub fn run_job_with_progress(
         image_path.display(), out_img.w, out_img.h, rinfo.sigma_psf, rej_rate * 100.0,
         t0.elapsed().as_secs_f32()
     ));
+
+    clk.lap("写出:主图");
 
     // ---- 原生尺寸副本（Python `native_1x`, pws.py:5487；CLI 同段）---------
     // 故意丢掉 drizzle 的增益：对成品做 fx×fx 块平均，得到与输入采样率可直接
@@ -1450,6 +1578,8 @@ pub fn run_job_with_progress(
     log(&format!("[输出] {}", neff_path.display()));
     log(&format!("[输出] {}", ncov_path.display()));
     log(&format!("[输出] {}", weights_path.display()));
+    clk.lap("写出:图件");
+    clk.report(&log);
 
     Ok(JobResult {
         image_path: image_path.to_string_lossy().into_owned(),

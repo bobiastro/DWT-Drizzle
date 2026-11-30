@@ -5,9 +5,26 @@ mod config;
 mod license;
 mod theme;
 
+/// 打包自检：`dwt-drizzle.exe --version`。
+///
+/// 发布版是 `windows_subsystem = "windows"`，进程自己没有控制台：从 cmd /
+/// PowerShell 启动时继承父进程的 stdout，`println!` 照样能落到终端；从资源
+/// 管理器启动就没有终端可写，所以再顺手写一份到 `%TEMP%`，自检不依赖终端。
+fn print_version_and_exit() -> ! {
+    let line = format!("DWT · Drizzle {}", license::VERSION);
+    println!("{line}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let p = std::env::temp_dir().join("dwt-drizzle-version.txt");
+    let _ = std::fs::write(&p, format!("{line}\n"));
+    std::process::exit(0);
+}
+
 fn main() -> eframe::Result<()> {
     // 自证模式：dwt-drizzle.exe --dump-pages <目录>
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| matches!(a.as_str(), "--version" | "-V" | "-v")) {
+        print_version_and_exit();
+    }
     match app::parse_dump_pages(&args) {
         Ok(Some(dir)) => app::set_dump_dir(dir),
         Ok(None) => {}

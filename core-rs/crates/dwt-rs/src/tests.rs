@@ -211,7 +211,7 @@ fn drizzle_many_matches_serial() {
     let mut b = Acc::new(plan);
     let places: Vec<FramePlace<'_>> = placements
         .iter()
-        .map(|&(ux, uy, theta, k)| FramePlace { img: &f, ux, uy, theta, k, w: &wmap, cfa: None })
+        .map(|&(ux, uy, theta, k)| FramePlace { img: &f, ux, uy, theta, k, w: &wmap, vsrc: None, cfa: None })
         .collect();
     drizzle_add_many(&mut b, &places, 1.0);
     assert_eq!(a.num.len(), b.num.len());
