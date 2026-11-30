@@ -127,6 +127,8 @@ struct Args {
     seed_frame: Option<usize>,
     ref_frame: Option<usize>,
     geom: Option<String>,
+    /// 成品出图前在**参考栅格**上做一次仿射精修（`--ref-warp 0` 关闭）。
+    ref_warp: f32,
     fixed_probe: bool,
     per_frame_stars: bool,
     fwhm_search: usize,
@@ -215,6 +217,7 @@ impl Default for Args {
             seed_frame: None,
             ref_frame: None,
             geom: None,
+            ref_warp: 1.0,
             fixed_probe: false,
             per_frame_stars: false,
             // 32 px, not Python's 0: this stack is dithered by tens of pixels
@@ -473,6 +476,10 @@ fn parse_args_from(argv: Vec<String>) -> Result<Args, String> {
                 a.geom = Some(val()?.to_string());
                 i += 2;
             }
+            "--ref-warp" => {
+                a.ref_warp = num(val()?, flag)? as f32;
+                i += 2;
+            }
             "--ref-frame" => {
                 a.ref_frame = Some(val()?.parse().map_err(|_| "bad --ref-frame".to_string())?);
                 i += 2;
@@ -583,7 +590,7 @@ fn parse_args_from(argv: Vec<String>) -> Result<Args, String> {
 
 const USAGE: &str = "dwt-rs --photos <dir> --out <dir> --tag t --limit N --crop 400 \
 [--pick O] [--drizzle 1] [--drizzle-scale 2] [--drizzle-pix 1] [--A 6] [--B 2] \
-[--aligned 1] [--center cy,cx] [--save-aux 1] [--report] [--gpu off|auto] [--jobs N]
+[--aligned 1] [--center cy,cx] [--save-aux 1] [--report] [--gpu auto|cpu|gpu] [--jobs N]
 
 already-aligned input (--aligned 1 -- say so only when the frames are registered):
   Registration is the default (`--aligned 0`).  `--aligned 1` skips it and adds
@@ -614,6 +621,12 @@ parity flags (Python 2.7.123-D semantics):
   --sharp-tiles K per-tile sharpness weights, KxK tiles (K >= 2).
   --xdrz P        WBPP registered dir / *.xdrz: per-frame geometry as a guess.
   --match F       after stacking, align/crop the product onto reference F.
+  --ref-warp[=0|1] with `--canvas-from F`: after the drizzle, fit one affine on
+                  the product's own stars against F and resample onto F's grid
+                  (default 1).  The per-frame similarity cannot absorb the
+                  anisotropic scale between the two drizzles; this layer can.
+                  Size and orientation never change and nothing is cropped.
+                  `--ref-warp 0` turns it off (per-frame similarity only).
   --cache[=0|1]   reuse the registration solution (~/.dwt-cache, DWT_CACHE_OFF=1).
   --cache-dir D   cache directory (default $DWT_CACHE_DIR or ~/.dwt-cache).
   --frames-dir D  write the prepared frames to D/pws_frames_*.dat and read back.
@@ -2326,18 +2339,24 @@ fn run_pipeline(    a: &Args,
     };
     let mut cache_hit = false;
     if let Some(k) = cache_key.as_ref() {
-        if let Some(c) = dwt_rs::feat::AlignCache::load(&cache_root, k) {
-            if c.n() == frames.len() {
+        match dwt_rs::feat::AlignCache::load(&cache_root, k) {
+            Ok(c) if c.n() == frames.len() => {
                 sims = c.to_sims();
                 anchored = c.keep.clone();
                 cache_hit = true;
                 println!(
-                    "[缓存] 命中上次的配准结果（{}/{} 帧，{}）；跳过测位移。要重测请加 --cache 0 或设 DWT_CACHE_OFF=1",
+                    "[缓存] 命中 {}/{} 帧（{}）；跳过测位移。要重测请加 --cache 0 或设 DWT_CACHE_OFF=1",
                     c.keep.iter().filter(|v| **v).count(),
                     frames.len(),
                     cache_root.display()
                 );
             }
+            Ok(c) => println!(
+                "[缓存] 记录的帧数对不上（{} vs {}），作废重算",
+                c.n(),
+                frames.len()
+            ),
+            Err(e) => println!("[缓存] 未命中：{e}"),
         }
     }
 
@@ -3152,64 +3171,83 @@ fn run_pipeline(    a: &Args,
     // LSPR needs the exact canvas→frame placement of every frame; keep the plan
     // the accumulator used (None = pre-aligned frames on their own grid).
     let mut lsp_plan: Option<Plan> = None;
-    if register && a.gpu != "off" {
+    // `--gpu auto|cpu|gpu`（`off` 是 `cpu` 的旧别名）。`auto` 会自动挑硬件适配器，
+    // 挑不到或跑挂了就打印 `[wgpu][fallback] reason=…` 回 CPU；`gpu` 只是不允许
+    // 「静默」回退，真失败还是得回 CPU 出图。
+    let gpu_mode = match a.gpu.as_str() {
+        "cpu" | "off" | "0" | "none" => "cpu",
+        "gpu" | "force" | "on" => "gpu",
+        _ => "auto",
+    };
+    if register && gpu_mode != "cpu" {
         println!("[GPU] 配准路径走 CPU（wgpu kernel 目前只支持平移）");
     }
     if let Some(why) = gpu_unhonored(&a) {
-        if a.gpu != "off" {
+        if gpu_mode != "cpu" {
             println!("[GPU] 跳过：{why} 只有 CPU 路径消费，改用 CPU 叠加");
+            println!("[wgpu][fallback] reason=unhonored:{why}");
         }
     }
     let gpu_out: Option<(Img, Vec<f32>)> =
-        if !register && a.gpu != "off" && gpu_unhonored(&a).is_none() && dwt_rs::gpu::available() {
-        let dx = vec![0.0f32; frames.len()];
-        let dy = vec![0.0f32; frames.len()];
-        let scale = if drz { a.dscale } else { 1.0 };
-        let plan = Plan::new(w, h, &dx, &dy, scale, margin);
-        lsp_plan = Some(plan);
-        let gpu_in = dwt_rs::gpu::GpuInput {
-            frames: &frames,
-            r: &rfield,
-            c: &c,
-            s: &s,
-            sig: &sigmas,
-            a_exp: a.a_exp,
-            b_exp: a.b_exp,
-            beta: a.beta,
-            cap: a.max_share,
-            sky: sky0,
-            rej_k: a.rej_k,
-            rej_frac: REJ_GATE,
-            m_ratio: 0.0,
-            s_scale: scale,
-            ox: plan.ox,
-            oy: plan.oy,
-            pixfrac: a.dpix,
-            ow: plan.w,
-            oh: plan.h,
-            ux: &dx,
-            uy: &dy,
-        };
-        let t_gpu = Instant::now();
-        match dwt_rs::gpu::stack_gpu(&gpu_in) {
-            Ok((img, neff_g)) => {
-                println!(
-                    "[GPU] {}  {}x{}  用时 {:.2}s",
-                    dwt_rs::gpu::adapter_info(),
-                    img.w,
-                    img.h,
-                    t_gpu.elapsed().as_secs_f32()
-                );
-                Some((img, neff_g))
-            }
-            Err(e) => {
-                println!("[GPU] 失败（回退 CPU）：{e}");
+        if !register && gpu_mode != "cpu" && gpu_unhonored(&a).is_none() {
+            if !dwt_rs::gpu::available() {
+                println!("[wgpu][fallback] reason=no_hardware_adapter（软件适配器不算）");
                 None
+            } else {
+                let dx = vec![0.0f32; frames.len()];
+                let dy = vec![0.0f32; frames.len()];
+                let scale = if drz { a.dscale } else { 1.0 };
+                let plan = Plan::new(w, h, &dx, &dy, scale, margin);
+                lsp_plan = Some(plan);
+                let gpu_in = dwt_rs::gpu::GpuInput {
+                    frames: &frames,
+                    r: &rfield,
+                    c: &c,
+                    s: &s,
+                    sig: &sigmas,
+                    // drizzle 分支的 CPU 口径是 `frame_sig = None`，别在这里偷偷
+                    // 打开：那会让 `thr` 多除一次 σ，排异结果与 CPU 不一致。
+                    has_sig: !drz,
+                    a_exp: a.a_exp,
+                    b_exp: a.b_exp,
+                    beta: a.beta,
+                    cap: a.max_share,
+                    sky: sky0,
+                    rej_k: a.rej_k,
+                    rej_frac: REJ_GATE,
+                    m_ratio: 0.0,
+                    drizzle_style: drz,
+                    s_scale: scale,
+                    ox: plan.ox,
+                    oy: plan.oy,
+                    pixfrac: a.dpix,
+                    ow: plan.w,
+                    oh: plan.h,
+                    ux: &dx,
+                    uy: &dy,
+                };
+                let t_gpu = Instant::now();
+                match dwt_rs::gpu::stack_gpu(&gpu_in) {
+                    Ok((img, neff_g)) => {
+                        println!(
+                            "[GPU] {}  {}x{}  用时 {:.2}s",
+                            dwt_rs::gpu::adapter_info(),
+                            img.w,
+                            img.h,
+                            t_gpu.elapsed().as_secs_f32()
+                        );
+                        Some((img, neff_g))
+                    }
+                    Err(e) => {
+                        println!("[GPU] 失败（回退 CPU）：{e}");
+                        println!("[wgpu][fallback] reason=stack_failed:{e}");
+                        None
+                    }
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let mut cov_acc: Vec<f32> = Vec::new();
     let mut out_plan: Option<Plan> = None;
@@ -3254,6 +3292,10 @@ fn run_pipeline(    a: &Args,
                 if k.is_empty() { 1.0 } else { median_of(&k) }
             };
             let s = (cw as f32 / w.max(1) as f32) / kn;
+            // 配准给的是「像素索引」坐标，散点核按「索引+0.5 是像素中心」解释；
+            // 两者差半个输入像素，在 s*k̄=2 的参考成品上就是 0.5 px 的双轴系统
+            // 偏移。挪原点（而不是改散点核），一处生效、1:1 路径为 0。
+            let ox = dwt_rs::canvas::half_pixel_origin(s, kn);
             let hh = h as f32 * s * kn;
             if (hh - ch as f32).abs() > 2.0f32.max(0.01 * ch as f32) {
                 return Err(format!(
@@ -3263,8 +3305,8 @@ fn run_pipeline(    a: &Args,
             if !size_only && (a.dscale - 1.0).abs() > 1e-6 {
                 println!("[画布] --canvas-from 已固定输出网格，忽略 --drizzle-scale {}", a.dscale);
             }
-            println!("[画布] 输出网格 = {cw}x{ch}（倍率 {s:.3}，配准尺度 k̄={kn:.3}，原点 0）");
-            Plan { s, ox: 0.0, oy: 0.0, w: cw, h: ch }
+            println!("[画布] 输出网格 = {cw}x{ch}（倍率 {s:.3}，配准尺度 k̄={kn:.3}，原点 {:.2}）", ox);
+            Plan { s, ox, oy: ox, w: cw, h: ch }
         } else if register {
             Plan::new_sim(w, h, &sims, a.dscale, 1.0, canvas)
         } else {
@@ -3677,6 +3719,67 @@ fn run_pipeline(    a: &Args,
     // equal-weight limit of Python's `(Σw)²/Σw²`, so reuse the coverage.
     if neff.len() != image.d.len() && cov_acc.len() == image.d.len() {
         neff = cov_acc.clone();
+    }
+
+    // ---- 参考域对齐精修（`--ref-warp`）--------------------------------------
+    // 相似变换（k、θ、平移）吃不掉「各向异性尺度」：实测 8 帧成品相对参考 master
+    // 在 y 上长 +3.2e-4、x 上短 -9.4e-5（4408 行上约 1.4 px 的拉伸），四角因此
+    // 各差 0.4~1.0 px 且方向不齐。这一层在成品自己的星点上拟合一次 6 参数仿射，
+    // 把成品重采样到参考栅格：尺寸/方向不变、不裁切、只挪亚像素。`--ref-warp 0`
+    // 关掉这条链，逐帧相似变换就是最终几何。
+    if a.ref_warp != 0.0 && !size_only {
+        if let Some(cim) = canvas_img.as_ref() {
+            if cim.w == image.w && cim.h == image.h {
+                let t_rw = Instant::now();
+                // 成品的覆盖边缘是 NaN（未落点），检测器吃不了 NaN，先铺天空。
+                let san = {
+                    let v: Vec<f32> = image.d.iter().copied().filter(|v| v.is_finite()).collect();
+                    let sky = if v.is_empty() { 0.0 } else { median_of(&v) };
+                    let mut d = image.d.clone();
+                    for p in d.iter_mut() {
+                        if !p.is_finite() {
+                            *p = sky;
+                        }
+                    }
+                    Img::from_vec(image.w, image.h, d)
+                };
+                let detect = |img: &Img| -> Vec<(f32, f32, f32)> {
+                    let st = dwt_rs::detect::build_star_table(img, 1200, 26, 18.0);
+                    dwt_rs::register::centroids(img, &st, 8)
+                        .into_iter()
+                        .filter(|v| v.0.is_finite() && v.1.is_finite())
+                        .collect()
+                };
+                let rc = detect(cim);
+                let mc = detect(&san);
+                match dwt_rs::refwarp::refine(&image, &rc, &mc) {
+                    Some((warped, msg)) => {
+                        println!(
+                            "[refwarp] 参考域精修 {msg}  用时 {:.2}s",
+                            t_rw.elapsed().as_secs_f32()
+                        );
+                        image = warped;
+                        let after = {
+                            let v: Vec<f32> =
+                                image.d.iter().copied().filter(|v| v.is_finite()).collect();
+                            let sky = if v.is_empty() { 0.0 } else { median_of(&v) };
+                            let mut d = image.d.clone();
+                            for p in d.iter_mut() {
+                                if !p.is_finite() {
+                                    *p = sky;
+                                }
+                            }
+                            Img::from_vec(image.w, image.h, d)
+                        };
+                        let mc2 = detect(&after);
+                        if let Some((_, r2, n2)) = dwt_rs::refwarp::fit(&rc, &mc2) {
+                            println!("[refwarp] 复测 {n2} 颗星  rms={r2:.3}px");
+                        }
+                    }
+                    None => println!("[refwarp] 残差在容差内或解不稳定，未重采样"),
+                }
+            }
+        }
     }
 
     // ---- PWS properties ---------------------------------------------------

@@ -700,6 +700,7 @@ name = "dwt-backend"
 version = "0.1.0"
 dependencies = [
  "dwt-rs",
+ "rayon",
  "serde",
  "serde_json",
  "sysinfo",

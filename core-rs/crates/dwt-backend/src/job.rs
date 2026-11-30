@@ -25,6 +25,7 @@ use dwt_rs::image::{self, Img};
 use dwt_rs::register::{self, Sim};
 use dwt_rs::rfield;
 use dwt_rs::stack;
+use rayon::prelude::*;
 use dwt_rs::xisf::{self, OutMeta, PwsDiag};
 
 /// 帧栈的来源。预算放得下就整栈驻留（旧版的快路径，一次 XISF 解码之后
@@ -34,6 +35,47 @@ use dwt_rs::xisf::{self, OutMeta, PwsDiag};
 enum Frames {
     Resident(Vec<Img>),
     Spill(FrameStore),
+}
+
+/// 一次「取一块帧」的结果：驻留时借切片，落盘时给自有缓冲。
+enum FrameChunk<'a> {
+    Borrowed(&'a [Img]),
+    Owned(Vec<Img>),
+}
+
+impl std::ops::Deref for FrameChunk<'_> {
+    type Target = [Img];
+    fn deref(&self) -> &[Img] {
+        match self {
+            FrameChunk::Borrowed(v) => v,
+            FrameChunk::Owned(v) => v,
+        }
+    }
+}
+
+/// 一个片段的并行粒度：驻留时每块 12 帧（rayon 自己再拆任务），落盘时每块
+/// 8 帧 —— 落盘要先把整块读进内存，块大一点摊销 IO，块小一点不撑预算。
+const PAR_CHUNK_RESIDENT: usize = 12;
+const PAR_CHUNK_SPILL: usize = 8;
+
+/// 按帧并行跑 `f`，结果按帧序收集。块内并行、块间串行，块首做一次取消检查。
+fn par_frames<T, F>(frames: &Frames, cancel: &AtomicBool, mut f: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(&Img) -> T + Sync,
+{
+    use rayon::prelude::*;
+    let n = frames.len();
+    let step = if frames.is_resident() { PAR_CHUNK_RESIDENT } else { PAR_CHUNK_SPILL };
+    let mut out: Vec<T> = Vec::with_capacity(n);
+    for i0 in (0..n).step_by(step) {
+        check_cancel(cancel)?;
+        let i1 = (i0 + step).min(n);
+        let ch = frames.chunk(i0, i1);
+        let mut part: Vec<T> = ch.par_iter().map(|img| f(img)).collect();
+        out.append(&mut part);
+    }
+    Ok(out)
 }
 
 /// 一次「取第 i 帧」的结果：驻留时借引用（零拷贝），落盘时给所有权。
@@ -68,7 +110,6 @@ impl Frames {
             Frames::Spill(s) => s.len(),
         }
     }
-
     fn is_resident(&self) -> bool {
         matches!(self, Frames::Resident(_))
     }
@@ -100,6 +141,22 @@ impl Frames {
             }
             Frames::Spill(s) => {
                 s.load_into(i, dst).map_err(|e| format!("读帧缓存 {i} 失败: {e}"))
+            }
+        }
+    }
+
+    /// 取 `[i0, i1)` 的整块视图。驻留时直接借源切片（零拷贝，rayon 可以在
+    /// 块内并行），落盘时按帧读进一块自有缓冲。逐帧内容与 `get(i)` 完全一致，
+    /// 所以下游并行计算的每一个结果都与串行版逐位相同。
+    fn chunk(&self, i0: usize, i1: usize) -> FrameChunk<'_> {
+        match self {
+            Frames::Resident(v) => FrameChunk::Borrowed(&v[i0..i1]),
+            Frames::Spill(s) => {
+                let mut out = Vec::with_capacity(i1 - i0);
+                for i in i0..i1 {
+                    out.push(s.load(i).unwrap_or_else(|e| panic!("读帧缓存 {i} 失败: {e}")));
+                }
+                FrameChunk::Owned(out)
             }
         }
     }
@@ -518,38 +575,60 @@ pub fn run_job_with_progress(
     let mut exps = Vec::with_capacity(selected.len());
     // keep every frame header: the product header is aggregated from them
     let mut metas: Vec<xisf::XisfMeta> = Vec::with_capacity(selected.len());
-    for (i, p) in selected.iter().enumerate() {
-        check_cancel(cancel)?;
-        let (meta, img) = xisf::read_xisf(p).map_err(|e| format!("读取 {}: {e}", p.display()))?;
-        let typ = meta.keyword_str("IMAGETYP").unwrap_or_default().to_ascii_lowercase();
-        if typ.contains("flat") || typ.contains("dark") || typ.contains("bias") {
-            return Err(format!("{} 不是 Light 帧", p.display()));
-        }
-        let exp = meta
-            .keyword_f64("EXPTIME")
-            .or_else(|| meta.keyword_f64("EXPOSURE"))
-            .unwrap_or(0.0);
-        if let Some((w, h)) = dims {
-            if (w, h) != (img.w, img.h) {
-                return Err(format!(
-                    "{} 尺寸 {}x{} 与首帧 {}x{} 不一致",
-                    p.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-                    img.w,
-                    img.h,
-                    w,
-                    h
-                ));
+    // 表头这一趟只要几何和 EXPTIME：用 `read_xisf_meta` 只读文件头，不碰像素
+    // 载荷（旧版为了读一个 EXPTIME 把 6 MP 全解码一遍，393 帧白花 ~25 s）。
+    // 逐帧独立，按块并行，再按帧序检查尺寸/类型，首个不一致的错误文本与串行版
+    // 逐字相同（顺序检查，先到先报）。
+    {
+        const HEAD_CHUNK: usize = 16;
+        let mut parts: Vec<(xisf::XisfMeta, f64)> = Vec::with_capacity(selected.len());
+        for i0 in (0..selected.len()).step_by(HEAD_CHUNK) {
+            check_cancel(cancel)?;
+            let i1 = (i0 + HEAD_CHUNK).min(selected.len());
+            let mut part: Vec<(xisf::XisfMeta, f64)> = selected[i0..i1]
+                .par_iter()
+                .map(|p| {
+                    let meta = xisf::read_xisf_meta(p)
+                        .map_err(|e| format!("读取 {}: {e}", p.display()))?;
+                    let exp = meta
+                        .keyword_f64("EXPTIME")
+                        .or_else(|| meta.keyword_f64("EXPOSURE"))
+                        .unwrap_or(0.0);
+                    Ok((meta, exp))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            parts.append(&mut part);
+            for j in 0..(i1 - i0) {
+                progress(JobProgress {
+                    stage: "读取素材".into(),
+                    current: i0 + j + 1,
+                    total: total + selected.len(),
+                });
             }
-        } else {
-            dims = Some((img.w, img.h));
         }
-        exps.push(exp);
-        metas.push(meta);
-        progress(JobProgress {
-            stage: "读取素材".into(),
-            current: i + 1,
-            total: total + selected.len(),
-        });
+        for (i, (meta, exp)) in parts.into_iter().enumerate() {
+            let p = &selected[i];
+            let typ = meta.keyword_str("IMAGETYP").unwrap_or_default().to_ascii_lowercase();
+            if typ.contains("flat") || typ.contains("dark") || typ.contains("bias") {
+                return Err(format!("{} 不是 Light 帧", p.display()));
+            }
+            if let Some((w, h)) = dims {
+                if (w, h) != (meta.width, meta.height) {
+                    return Err(format!(
+                        "{} 尺寸 {}x{} 与首帧 {}x{} 不一致",
+                        p.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                        meta.width,
+                        meta.height,
+                        w,
+                        h
+                    ));
+                }
+            } else {
+                dims = Some((meta.width, meta.height));
+            }
+            exps.push(exp);
+            metas.push(meta);
+        }
     }
     let (w0, h0) = dims.ok_or("没有可用帧")?;
     log(&format!("[读数] {} 帧，{}×{}，曝光中位 {:.1}s", selected.len(), w0, h0, median_f64(&exps)));
@@ -608,41 +687,56 @@ pub fn run_job_with_progress(
     let mut src_idx: Vec<usize> = (0..selected.len()).collect();
     let mut frame_sigmas: Vec<f32> = Vec::with_capacity(selected.len());
     let mut skies: Vec<f32> = Vec::with_capacity(selected.len());
-    for (i, p) in selected.iter().enumerate() {
+    let read_step = PAR_CHUNK_SPILL;
+    for i0 in (0..selected.len()).step_by(read_step) {
         check_cancel(cancel)?;
-        let (_, src) = xisf::read_xisf(p).map_err(|e| format!("读取 {}: {e}", p.display()))?;
-        let mut img = if cfg.crop > 0 { src.crop(cx, cy, cw, ch) } else { src };
-        let exp = exps[i];
-        if exp.is_finite() && exp > 1.0 {
-            let f = EXPTIME_REF / exp as f32;
-            for v in &mut img.d {
-                *v *= f;
-            }
+        let i1 = (i0 + read_step).min(selected.len());
+        let part: Vec<(Img, f32, f32)> = selected[i0..i1]
+            .par_iter()
+            .enumerate()
+            .map(|(j, p)| {
+                let i = i0 + j;
+                let (_, src) =
+                    xisf::read_xisf(p).map_err(|e| format!("读取 {}: {e}", p.display()))?;
+                let mut img = if cfg.crop > 0 { src.crop(cx, cy, cw, ch) } else { src };
+                let exp = exps[i];
+                if exp.is_finite() && exp > 1.0 {
+                    let f = EXPTIME_REF / exp as f32;
+                    for v in &mut img.d {
+                        *v *= f;
+                    }
+                }
+                let sky = image::median_of(&sample_stride(&img, 4));
+                let sig = detect::noise_sigma(&img);
+                // `bg_r > 0` 用「低阶面 + 径向偶次项」模型（Python bggrad.py:86-153），否则原样 flatten。
+                if cfg.bg_r.is_finite() && cfg.bg_r > 0.0 {
+                    let _ = dwt_rs::pws::bg_radial_subtract(
+                        &mut img,
+                        cfg.bgdeg.max(0) as usize,
+                        cfg.bg_r as usize,
+                    );
+                } else {
+                    let _ = bggrad::flatten(&mut img, cfg.bgdeg.max(0) as usize);
+                }
+                Ok((img, sky, sig))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (j, (img, sky, sig)) in part.into_iter().enumerate() {
+            let i = i0 + j;
+            let exp = exps[i];
+            log(&format!(
+                "[归一] 帧{i} sky={sky:.4} σ={sig:.4} 曝光={exp:.1}s fwhm_search={}",
+                cfg.fwhm_search
+            ));
+            frame_sigmas.push(sig.max(1e-6));
+            skies.push(sky);
+            frames.push(img).map_err(|e| format!("写帧缓存失败: {e}"))?;
+            progress(JobProgress {
+                stage: "归一化".into(),
+                current: selected.len() + i + 1,
+                total: total + selected.len(),
+            });
         }
-        let sky = image::median_of(&sample_stride(&img, 4));
-        let sig = detect::noise_sigma(&img);
-        // `bg_r > 0` 用「低阶面 + 径向偶次项」模型（Python bggrad.py:86-153），否则原样 flatten。
-        if cfg.bg_r.is_finite() && cfg.bg_r > 0.0 {
-            let _ = dwt_rs::pws::bg_radial_subtract(
-                &mut img,
-                cfg.bgdeg.max(0) as usize,
-                cfg.bg_r as usize,
-            );
-        } else {
-            let _ = bggrad::flatten(&mut img, cfg.bgdeg.max(0) as usize);
-        }
-        log(&format!(
-            "[归一] 帧{i} sky={sky:.4} σ={sig:.4} 曝光={exp:.1}s fwhm_search={}",
-            cfg.fwhm_search
-        ));
-        frame_sigmas.push(sig.max(1e-6));
-        skies.push(sky);
-        frames.push(img).map_err(|e| format!("写帧缓存失败: {e}"))?;
-        progress(JobProgress {
-            stage: "归一化".into(),
-            current: selected.len() + i + 1,
-            total: total + selected.len(),
-        });
     }
     let mut nf = frames.len();
 
@@ -711,13 +805,15 @@ pub fn run_job_with_progress(
     // 叠加。不能只降权——`strip_weights` 逐像素归一 mean_i(W)=1，某个画布像素
     // 只剩这一帧覆盖时分母只剩它自己，标量权重被整体约掉，拖尾照样留痕。
     if cfg.trail_drop {
-        let mut hits: Vec<Option<(usize, f32)>> = Vec::with_capacity(nf);
-        for i in 0..nf {
-            check_cancel(cancel)?;
-            let f = frames.get(i).into_owned();
-            let (px, ln) = dwt_rs::trail::trail_pixels(&f);
-            hits.push((ln > 0.0).then_some((px, ln)));
-            progress(JobProgress {
+        // 逐帧独立 → 按帧并行（块内 rayon，块间串行），结果按帧序收集，与
+        // 串行循环逐位相同：`trail_pixels` 只读本帧，不共享任何累加器。
+        let probe_stage = &progress;
+        let hits: Vec<Option<(usize, f32)>> = par_frames(&frames, cancel, |f| {
+            let (px, ln) = dwt_rs::trail::trail_pixels(f);
+            (ln > 0.0).then_some((px, ln))
+        })?;
+        for i in 0..hits.len() {
+            probe_stage(JobProgress {
                 stage: "拖尾".into(),
                 current: selected.len() + i + 1,
                 total: total + 2 * selected.len(),
@@ -750,25 +846,34 @@ pub fn run_job_with_progress(
 
     // Pick the frame with the most detected stars, then measure all frames on
     // that common star table (matching the CLI pipeline).
+    //
+    // 星表逐帧独立（只读本帧像素），按帧并行算；结果按帧序收集，`>` 比较让
+    // 并列时仍取**第一个**最大帧，与串行循环的 `best` 完全一致。表本身留着给
+    // 下面配准复用：配准循环原本每帧再建一次同样的表（约一半星表时间白花）。
+    let mut tables: Vec<Vec<(usize, usize)>> = par_frames(&frames, cancel, |f| {
+        detect::build_star_table(f, cfg.n_star, 26, 25.0)
+    })?;
     let mut best = (0usize, 0usize);
-    for i in 0..nf {
-        check_cancel(cancel)?;
-        let f = frames.get(i).into_owned();
-        let n = detect::build_star_table(&f, cfg.n_star, 26, 25.0).len();
-        if n > best.1 {
-            best = (i, n);
+    for (i, t) in tables.iter().enumerate() {
+        if t.len() > best.1 {
+            best = (i, t.len());
         }
-        progress(JobProgress {
-            stage: "星表".into(),
-            current: selected.len() * 2 + i + 1,
-            total: total + selected.len(),
-        });
+    }
+    {
+        let probe_stage = &progress;
+        for i in 0..nf {
+            probe_stage(JobProgress {
+                stage: "星表".into(),
+                current: selected.len() * 2 + i + 1,
+                total: total + selected.len(),
+            });
+        }
     }
     let mut probe = best.0;
     // 探针帧整帧常驻：配准的 `centroids` 反复用它，一帧 24 MB 不算负担。
     let mut probe_img =
         frames.get(probe).into_owned();
-    let mut stars = detect::build_star_table(&probe_img, cfg.n_star, 26, 25.0);
+    let mut stars = tables[probe].clone();
 
     clk.lap("星表");
 
@@ -789,12 +894,13 @@ pub fn run_job_with_progress(
     } else {
         stars.clone()
     };
-    let mut fwhms = Vec::with_capacity(nf);
+    // 逐帧独立：每帧只读本帧 + 共享的 `cstars`，并行后按帧序收集结果，日志
+    // 仍按帧序打印（日志顺序与串行版一致，便于和旧日志逐行比对）。
+    let mut fwhms: Vec<f32> = par_frames(&frames, cancel, |f| {
+        detect::measure_fwhm_search(f, &cstars, 16, cfg.fwhm_search)
+    })?;
     for i in 0..nf {
-        check_cancel(cancel)?;
-        let f = frames.get(i).into_owned();
-        let v = detect::measure_fwhm_search(&f, &cstars, 16, cfg.fwhm_search);
-        fwhms.push(v);
+        let v = fwhms[i];
         let msg = if v.is_finite() {
             format!("[C] 帧{i} FWHM={v:.2}px")
         } else {
@@ -818,6 +924,7 @@ pub fn run_job_with_progress(
             frames.retain(&keep);
             nf = frames.len();
             fwhms = keep.iter().map(|&i| fwhms[i]).collect();
+            tables = keep.iter().map(|&i| std::mem::take(&mut tables[i])).collect();
             frame_sigmas = keep.iter().map(|&i| frame_sigmas[i]).collect();
             src_idx = keep.iter().map(|&i| src_idx[i]).collect();
             log(&format!(
@@ -871,7 +978,21 @@ pub fn run_job_with_progress(
         // 走 `.xdrz` 时不查也不写缓存：那些变换不属于本实现的求解器，缓存键里
         // 也没有它，命中旧记录会把上一次的几何当成这次的（CLI `main.rs`:2237 同款）。
         let cache_on = dwt_rs::feat::cache_enabled(cfg.cache) && xdrz_dir.is_none();
-        let cache_root = dwt_rs::feat::cache_root(Some(cfg.cache_dir.trim()));
+        // 缓存目录：显式填了就用它；留空时自动嗅探素材目录附近的 `.dwt-cache/`
+        // 或已有的 `align-*.npz`；都没有才退回 `~/.dwt-cache`（Python 版默认）。
+        let (cache_root, cache_how) = if !cfg.cache_dir.trim().is_empty() {
+            (std::path::PathBuf::from(cfg.cache_dir.trim()), "手动指定".to_string())
+        } else if let Some((p, why)) = dwt_rs::feat::sniff_cache_root(std::path::Path::new(&cfg.photos)) {
+            (p, why)
+        } else {
+            (
+                dwt_rs::feat::cache_root(None),
+                "素材目录附近没有 .dwt-cache/align-*.npz，用默认目录".to_string(),
+            )
+        };
+        if cache_on {
+            log(&format!("[缓存] 自动使用 {}（{cache_how}）", cache_root.display()));
+        }
         let cache_key = dwt_rs::feat::frames_key(
             &selected,
             &[
@@ -883,11 +1004,7 @@ pub fn run_job_with_progress(
                 ("aligned".to_string(), "0".to_string()),
             ],
         );
-        let cached = if cache_on {
-            dwt_rs::feat::AlignCache::load(&cache_root, &cache_key)
-        } else {
-            None
-        };
+        let cached = if cache_on { Some(dwt_rs::feat::AlignCache::load(&cache_root, &cache_key)) } else { None };
         let mut dropped: Vec<(usize, String)> = Vec::new();
         let mut anchored_by_ext = false;
         // `.xdrz` 路径下真正拿到几何的帧数（逐帧精修 + 直用初值）。旧代码的
@@ -895,8 +1012,8 @@ pub fn run_job_with_progress(
         // 「成功 0」——那是计数漏加，不是一帧都没成。
         let mut n_xdrz_ok = 0usize;
         let mut cache_note = String::new();
-        if let Some(c) = cached.as_ref() {
-            if c.n() == selected.len() && c.keep.len() == selected.len() {
+        match cached {
+            Some(Ok(c)) if c.n() == selected.len() && c.keep.len() == selected.len() => {
                 for (k, &oi) in src_idx.iter().enumerate() {
                     sims[k] = Sim {
                         ux: c.ux[oi],
@@ -911,22 +1028,27 @@ pub fn run_job_with_progress(
                     }
                 }
                 anchored_by_ext = true;
+                let hit = c.keep.iter().filter(|v| **v).count();
                 cache_note = format!(
-                    "[缓存] 命中上次的配准结果，跳过求解：{}",
+                    "[缓存] 命中 {hit}/{} 帧，跳过配准求解：{}",
+                    selected.len(),
                     dwt_rs::feat::AlignCache::path(&cache_root, &cache_key).display()
                 );
-            } else {
+            }
+            Some(Ok(c)) => {
                 cache_note = format!(
-                    "[缓存] 记录的帧数对不上（{} vs {}），重新配准",
+                    "[缓存] 记录的帧数对不上（{} vs {}），作废重算",
                     c.n(),
                     selected.len()
                 );
             }
-        } else if cache_on {
-            cache_note = format!(
-                "[缓存] 没有可用记录，本次配准会写入 {}",
-                dwt_rs::feat::AlignCache::path(&cache_root, &cache_key).display()
-            );
+            Some(Err(e)) => {
+                cache_note = format!(
+                    "[缓存] 未命中：{e}；本次结果会写入 {}",
+                    dwt_rs::feat::AlignCache::path(&cache_root, &cache_key).display()
+                );
+            }
+            None => {}
         }
         if !cache_note.is_empty() {
             log(&cache_note);
@@ -992,31 +1114,56 @@ pub fn run_job_with_progress(
                 let pc = register::centroids(&probe_img, &stars, 8);
                 let mut refined = 0usize;
                 let mut direct = 0usize;
-                for (k, &oi) in src_idx.iter().enumerate() {
-                    match table.get(oi).and_then(|e| e.as_ref()) {
-                        Some(e) => {
-                            if k == probe {
-                                sims[k] = Sim::identity();
-                                continue;
-                            }
-                            let si =
-                                Sim { ux: e.ux, uy: e.uy, theta: e.theta, k: e.k, rms: 0.0, n: 0 };
-                            // 帧 -> 探针（drizzle 直接吃这个），再取逆当初值。
-                            let to_canvas = sp.inverse().compose(&si);
-                            let guess = to_canvas.inverse();
-                            let fk = frames.get(k).into_owned();
-                            match dwt_rs::feat::refine_sim(&fk, &pc, &guess) {
-                                Some(r) => {
-                                    sims[k] = r;
-                                    refined += 1;
+                // 逐帧精修只读本帧 + 探针质心表，帧间无依赖 → 按块并行；结果
+                // 按帧序回填，`dropped` 的顺序与串行循环一致（都是升序 k）。
+                let step = if frames.is_resident() { PAR_CHUNK_RESIDENT } else { PAR_CHUNK_SPILL };
+                for i0 in (0..nf).step_by(step) {
+                    check_cancel(cancel)?;
+                    let i1 = (i0 + step).min(nf);
+                    let ch = frames.chunk(i0, i1);
+                    let part: Vec<(usize, Option<Sim>, bool)> = ch
+                        .par_iter()
+                        .enumerate()
+                        .map(|(j, fk)| {
+                            let k = i0 + j;
+                            let oi = src_idx[k];
+                            match table.get(oi).and_then(|e| e.as_ref()) {
+                                None => (k, None, false),
+                                Some(e) => {
+                                    if k == probe {
+                                        return (k, Some(Sim::identity()), false);
+                                    }
+                                    let si = Sim {
+                                        ux: e.ux,
+                                        uy: e.uy,
+                                        theta: e.theta,
+                                        k: e.k,
+                                        rms: 0.0,
+                                        n: 0,
+                                    };
+                                    // 帧 -> 探针（drizzle 直接吃这个），再取逆当初值。
+                                    let to_canvas = sp.inverse().compose(&si);
+                                    let guess = to_canvas.inverse();
+                                    match dwt_rs::feat::refine_sim(fk, &pc, &guess) {
+                                        Some(r) => (k, Some(r), true),
+                                        None => (k, Some(to_canvas), false),
+                                    }
                                 }
-                                None => {
-                                    sims[k] = to_canvas;
+                            }
+                        })
+                        .collect();
+                    for (k, sim, was_refined) in part {
+                        match sim {
+                            Some(s) => {
+                                sims[k] = s;
+                                if was_refined {
+                                    refined += 1;
+                                } else if k != probe {
                                     direct += 1;
                                 }
                             }
+                            None => dropped.push((k, ".xdrz 里没有对应帧".to_string())),
                         }
-                        None => dropped.push((k, ".xdrz 里没有对应帧".to_string())),
                     }
                 }
                 // 「成功」是**真的拿到几何的帧数**：`.xdrz` 这条路走的是 PI 的
@@ -1036,6 +1183,33 @@ pub fn run_job_with_progress(
         // `theta` vs `theta+180` on held-out stars (register::estimate_decided):
         // a meridian flip is a genuine 176..179 deg solution, a coincidental
         // asterism match has to be refused instead of forced into the canvas.
+        //
+        // 求解本身逐帧独立（`prepare`：三个假设 + 留出打分 + 9 档尺度精修，
+        // 全都不看 `prior_theta`），所以先按帧并行算完，再串行过一致性门
+        // （`decide_prepared`）。门是逐帧链式依赖上一帧的 theta，不能并行；
+        // 但它只做比较，不重算几何，数值与拆分前逐位相同。
+        let preps: Vec<register::Prep> = if anchored_by_ext {
+            Vec::new()
+        } else {
+            let mut v: Vec<register::Prep> = Vec::with_capacity(nf);
+            let step = if frames.is_resident() { PAR_CHUNK_RESIDENT } else { PAR_CHUNK_SPILL };
+            for i0 in (0..nf).step_by(step) {
+                check_cancel(cancel)?;
+                let i1 = (i0 + step).min(nf);
+                let ch = frames.chunk(i0, i1);
+                let mut part: Vec<register::Prep> = ch
+                    .par_iter()
+                    .enumerate()
+                    .map(|(j, f)| {
+                        let i = i0 + j;
+                        let cc = register::centroids(f, &tables[i], 8);
+                        register::prepare(&refc, &cc, 64.0, (f.w as f32, f.h as f32))
+                    })
+                    .collect();
+                v.append(&mut part);
+            }
+            v
+        };
         let mut prior_theta = 0.0f32;
         for i in 0..nf {
             if anchored_by_ext {
@@ -1045,16 +1219,7 @@ pub fn run_job_with_progress(
                 continue;
             }
             check_cancel(cancel)?;
-            let f = frames.get(i).into_owned();
-            let own = detect::build_star_table(&f, cfg.n_star, 26, 25.0);
-            let cc = register::centroids(&f, &own, 8);
-            let d = register::estimate_decided(
-                &refc,
-                &cc,
-                64.0,
-                (f.w as f32, f.h as f32),
-                Some(prior_theta),
-            );
+            let d = register::decide_prepared(preps[i].clone(), Some(prior_theta));
             match d.sim {
                 Some(sim) => {
                     let ev: Vec<String> = d
@@ -1361,12 +1526,19 @@ pub fn run_job_with_progress(
         None
     };
     if let Some(ws) = wstore.as_mut() {
-        let mut w = Img::new(cw, ch);
-        for i in 0..nf {
+        // 权重逐帧独立（`mean` 是只读的预计算平面），`many_into` 按帧并行、
+        // 帧内串行（避免嵌套并行），逐元素表达式与 `one_into` 逐字相同。
+        let batch = PAR_CHUNK_SPILL;
+        let mut buf: Vec<Img> = (0..batch).map(|_| Img::new(cw, ch)).collect();
+        let mut i0 = 0usize;
+        while i0 < nf {
             check_cancel(cancel)?;
-            let tile = tiles.as_deref().and_then(|t| t.get(i)).map(|v| v.as_slice());
-            wctx.one_into(i, &rfield_img, tile, &mut w.d);
-            ws.push(&w).map_err(|e| format!("写权重缓存失败: {e}"))?;
+            let n = batch.min(nf - i0);
+            wctx.many_into(i0, n, &rfield_img, tiles.as_deref(), &mut buf);
+            for w in buf.iter().take(n) {
+                ws.push(w).map_err(|e| format!("写权重缓存失败: {e}"))?;
+            }
+            i0 += n;
         }
     }
     let sky_level = image::median_of(&sample_stride(&probe_img, 4));
@@ -1380,7 +1552,11 @@ pub fn run_job_with_progress(
 
 
     let mut acc = Acc::new(plan);
-    let mut sq_acc = Acc::new(acc.plan);
+    // 只需要 `Σw²`（`N_eff = den²/Σw²`），所以只留一张平面：原来整份
+    // `Acc` 的 num/den/cov 三张（每张 97 MB）里两张从来没被读过，留着纯粹
+    // 是峰值和带宽上的浪费。现在和 `acc` 在同一次散点里累加（见
+    // `drizzle_add_many_sq`），数值与分开两遍完全相同。
+    let mut sq_num = vec![0.0f32; acc.num.len()];
     let pixfrac = if cfg.drizzle { cfg.drizzle_pix.clamp(0.3, 1.0) } else { 1.0 };
     // 单色（已校准）路径的液滴边长 = pixfrac，与 Python 一致（CLI 的 `dmul = 1`）。
     // 旧代码在 `!aligned` 时乘 2，那是「开了配准就加倍」的启发式，等价于 CFA 的
@@ -1561,34 +1737,28 @@ pub fn run_job_with_progress(
             // 串行，48 帧 × 6.08 M 要多花 20 s。`ncov/nbad` 只读，
             // `canvas_pass2_one` 内部用 atomic 汇总计数，并发安全。
             if let Some((rule, ncov, nbad, dm, exp_n)) = rej_setup.as_ref() {
-                // dwt-backend 没有 rayon 依赖，这里用 `thread::scope` 按帧分块
-                // （4 路足够：单帧 6.08 M 像素，48 帧一轮）。
-                let nt = 4.min(nb.max(1));
-                let chunk = nb.div_ceil(nt);
-                std::thread::scope(|sc| {
-                    for (t, wchunk) in batch_w[..nb].chunks_mut(chunk).enumerate() {
-                        let base = t * chunk;
-                        let views = &views;
-                        let sims = &sims;
-                        let rule = rule;
-                        sc.spawn(move || {
-                            for (b, w) in wchunk.iter_mut().enumerate() {
-                                let idx = base + b;
-                                let _ = dwt_rs::drzrej::canvas_pass2_one(
-                                    &views[idx],
-                                    w,
-                                    &sims[i0 + idx],
-                                    plan,
-                                    rule,
-                                    *dm,
-                                    ncov,
-                                    nbad,
-                                    *exp_n,
-                                );
-                            }
-                        });
-                    }
-                });
+                // 逐帧独立 → 交给 rayon（它自己会喂满所有核；原先的
+                // `thread::scope` 固定 4 路，与帧内按带的 rayon 叠加后会开
+                // 48 个线程抢 6 个物理核，实测反而更慢）。
+                let rule = rule;
+                let ncov = ncov.as_slice();
+                let nbad = nbad.as_slice();
+                batch_w[..nb]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(idx, w)| {
+                        let _ = dwt_rs::drzrej::canvas_pass2_one(
+                            &views[idx],
+                            w,
+                            &sims[i0 + idx],
+                            plan,
+                            rule,
+                            *dm,
+                            ncov,
+                            nbad,
+                            *exp_n,
+                        );
+                    });
             }
             let places: Vec<drizzle::FramePlace<'_>> = (0..nb)
                 .map(|b| {
@@ -1605,23 +1775,7 @@ pub fn run_job_with_progress(
                     }
                 })
                 .collect();
-            drizzle::drizzle_add_many(&mut acc, &places, pf_drop);
-            let places_sq: Vec<drizzle::FramePlace<'_>> = (0..nb)
-                .map(|b| {
-                    let s = &sims[i0 + b];
-                    drizzle::FramePlace {
-                        img: &views[b],
-                        ux: s.ux,
-                        uy: s.uy,
-                        theta: s.theta,
-                        k: s.k,
-                        w: &batch_w[b].d,
-                        vsrc: Some(&batch_w[b].d),
-                        cfa: None,
-                    }
-                })
-                .collect();
-            drizzle::drizzle_add_many(&mut sq_acc, &places_sq, pf_drop);
+            drizzle::drizzle_add_many_sq(&mut acc, &mut sq_num, &places, pf_drop);
             progress(JobProgress {
                 stage: "叠加".into(),
                 current: selected.len() * 5 + i1,
@@ -1678,7 +1832,7 @@ pub fn run_job_with_progress(
     if cfg.drizzle || !cfg.aligned {
         for p in 0..neff.len() {
             let w = acc.den[p];
-            let w2 = sq_acc.num[p];
+            let w2 = sq_num[p];
             neff[p] = if w2 > 1e-12 { w * w / w2 } else { 0.0 };
         }
     } else {

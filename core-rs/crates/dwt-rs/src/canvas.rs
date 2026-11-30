@@ -43,6 +43,27 @@ pub fn split_size(t: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// 配准坐标 ↔ drizzle 散点坐标的半像素换算：画布原点该挪多少。
+///
+/// 两条链的像素中心约定不一样，且**都必须保持**——`register::centroids` 给的是
+/// 像素索引（像素中心落在整数上），`drizzle::scatter` 的 `xc = x + 0.5` 把索引当
+/// 格子起点（像素中心落在 `x+0.5`）。把一个「索引空间」的相似变换直接喂给散点，
+/// 每帧就会整体偏移 `0.5*(s*k̄ - 1)` 个画布像素：参考是 2× 成品（`s*k̄ = 2`）时
+/// 正好 0.5 px 双轴同向，实测成品相对参考星点中心偏 `(+1.06, +1.45) px`，
+/// 四角 `2.2 / 0.7 / 3.4 / 2.7 px` 不齐。
+///
+/// 散点式子（`drizzle.rs:576`）是
+/// `X = s*(k*(ct*xc - st*yc) + ux) + ox`，要让它等于索引空间的目的地
+/// `q = k*(ct*x - st*y) + ux` 再加半个像素（连续坐标 = 索引 + 0.5），
+/// 就需要 `ox = 0.5 - 0.5*s*k*(ct - st)`、`oy = 0.5 - 0.5*s*k*(st + ct)`。
+/// 旋转量在成品上是 0.0x°，`ct∓st ≈ 1`，所以两轴取同一个值
+/// `0.5*(1 - s*k̄)` 就够（残差 `0.5*s*k*st ≤ 0.01 px`）。
+///
+/// `s*k̄ = 1`（1:1 已对齐叠加）时返回 0，不影响那条路径。
+pub fn half_pixel_origin(s: f32, kn: f32) -> f32 {
+    0.5 * (1.0 - s * kn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +94,17 @@ mod tests {
         assert_eq!(canvas_spec("5516x4408x2"), CanvasSpec::File("5516x4408x2".into()));
         // 8×8 这种小网格不算（最小 16），当成路径交给下游报错更好过静默出错。
         assert_eq!(canvas_spec("8x8"), CanvasSpec::File("8x8".into()));
+    }
+
+    #[test]
+    fn half_pixel_origin_tracks_scale() {
+        // 2× 成品：索引→连续要退半个像素。
+        assert!((half_pixel_origin(1.0, 2.0) + 0.5).abs() < 1e-6);
+        // 1:1 叠加：不动。
+        assert!(half_pixel_origin(1.0, 1.0).abs() < 1e-6);
+        // 3× 画布（s*k = 3）→ -1 px。
+        assert!((half_pixel_origin(1.0, 3.0) + 1.0).abs() < 1e-6);
+        // s 已经吸收了 k 的情况（s*k 仍是 2）结论不变。
+        assert!((half_pixel_origin(0.5, 4.0) + 0.5).abs() < 1e-6);
     }
 }

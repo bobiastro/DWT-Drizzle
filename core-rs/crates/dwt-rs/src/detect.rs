@@ -17,8 +17,16 @@ pub fn build_star_table(sref: &Img, n_star: usize, margin: usize, iso_px: f32) -
         return Vec::new();
     }
     let sky = median_of(&sref.d);
-    let dev: Vec<f32> = sref.d.iter().map(|v| (v - sky).abs()).collect();
-    let nz = 1.4826 * median_of(&dev);
+    // `nz` 只在下面对 `DWT_RS_DEBUG` 的诊断行里用到。它要一次 600 万元素的
+    // copy + abs + O(n) select（实测 0.08–0.15 s/帧，393 帧就是 30–60 s），
+    // 所以只在真要打印时才算。
+    let debug = std::env::var("DWT_RS_DEBUG").is_ok();
+    let nz = if debug {
+        let dev: Vec<f32> = sref.d.iter().map(|v| (v - sky).abs()).collect();
+        1.4826 * median_of(&dev)
+    } else {
+        0.0
+    };
     // DAOStarFinder works on a background-subtracted image; the raw sky here is
     // ~25x the noise, so without this every pixel would clear a 5 sigma cut.
     let bg = crate::image::box_filter(sref, 31);
@@ -54,7 +62,7 @@ pub fn build_star_table(sref: &Img, n_star: usize, margin: usize, iso_px: f32) -
             cand.push((v, x, y));
         }
     }
-    if std::env::var("DWT_RS_DEBUG").is_ok() {
+    if debug {
         eprintln!("[table] sky={sky:.4e} nz={nz:.4e} thresh={thresh:.4e} peak_max={peak_max:.4e} cand={}", cand.len());
         let mut top = cand.clone();
         top.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -440,20 +448,23 @@ pub fn measure_fwhm_search(
     half: usize,
     search: usize,
 ) -> f32 {
-    // stars are independent, so spread them over the rayon pool (this loop is the
-    // dominant cost on a 60-frame full-frame run)
-    let vals: Vec<f32> = stars
-        .par_iter()
-        .filter_map(|&(x, y)| {
-            // python's `kut` drops stars whose *seed* window already leaves the frame
-            if x < half || y < half || x + half >= img.w || y + half >= img.h {
-                return None;
-            }
-            let (cx, cy) = recenter_brightest(img, x, y, half, search);
-            let v = fwhm_at(img, cx, cy, half)?;
-            if v.is_finite() && v > 0.5 && v < 40.0 { Some(v) } else { None }
-        })
-        .collect();
+    // Stars are independent, so spread them over the rayon pool — unless the
+    // caller already runs one frame per worker (`set_seq_filters(true)`), in
+    // which case an inner `par_iter` just steals the outer parallelism.
+    let one = |&(x, y): &(usize, usize)| -> Option<f32> {
+        // python's `kut` drops stars whose *seed* window already leaves the frame
+        if x < half || y < half || x + half >= img.w || y + half >= img.h {
+            return None;
+        }
+        let (cx, cy) = recenter_brightest(img, x, y, half, search);
+        let v = fwhm_at(img, cx, cy, half)?;
+        if v.is_finite() && v > 0.5 && v < 40.0 { Some(v) } else { None }
+    };
+    let vals: Vec<f32> = if crate::image::seq_filters() {
+        stars.iter().filter_map(one).collect()
+    } else {
+        stars.par_iter().filter_map(one).collect()
+    };
     if std::env::var("DWT_RS_DEBUG").is_ok() {
         eprintln!("  kept {} of {} stars", vals.len(), stars.len());
     }

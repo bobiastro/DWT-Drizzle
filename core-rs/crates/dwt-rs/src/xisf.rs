@@ -232,7 +232,15 @@ pub fn read_xisf_luma(path: &Path) -> Result<(XisfMeta, Img), String> {
     Ok((meta, Img::from_vec(w, h, d)))
 }
 
-fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
+/// Read only the header block of an XISF, without touching the pixel payload.
+/// The frame-scan pass needs geometry + FITS keywords only; decoding 6 MP just
+/// to read `EXPTIME` cost ~25 s over a 393-frame night.
+pub fn read_xisf_meta(path: &Path) -> Result<XisfMeta, String> {
+    let (_f, xml) = open_header(path)?;
+    Ok(parse_header(&xml)?.meta)
+}
+
+fn open_header(path: &Path) -> Result<(File, String), String> {
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut head = [0u8; 16];
     f.read_exact(&mut head).map_err(|e| format!("read header: {e}"))?;
@@ -242,8 +250,17 @@ fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
     let header_len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
     let mut xml_buf = vec![0u8; header_len];
     f.read_exact(&mut xml_buf).map_err(|e| format!("read xml: {e}"))?;
-    let xml = String::from_utf8_lossy(&xml_buf).to_string();
+    Ok((f, String::from_utf8_lossy(&xml_buf).to_string()))
+}
 
+struct ParsedHeader {
+    meta: XisfMeta,
+    location: String,
+    compression: Option<String>,
+    byte_order: String,
+}
+
+fn parse_header(xml: &str) -> Result<ParsedHeader, String> {
     let image_start = xml.find("<Image").ok_or("no <Image> element")?;
     let image_end = image_start + xml[image_start..].find('>').ok_or("bad <Image>")?;
     let image_tag = &xml[image_start..image_end];
@@ -265,8 +282,8 @@ fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
         Some((lo, hi))
     });
     let location = attr(image_tag, "location").unwrap_or("");
-    let compression = attr(image_tag, "compression");
-    let byte_order = attr(image_tag, "byteOrder").unwrap_or("little");
+    let compression = attr(image_tag, "compression").map(|s| s.to_string());
+    let byte_order = attr(image_tag, "byteOrder").unwrap_or("little").to_string();
 
     // Metadata/properties + FITSKeyword children live inside the `<Image>` element;
     // the `<Metadata>` block also carries `XISF:` properties, which are *not* the
@@ -335,6 +352,29 @@ fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
         cursor = close.max(s + 1);
     }
 
+    Ok(ParsedHeader {
+        meta: XisfMeta {
+            width,
+            height,
+            channels,
+            sample_format,
+            color_space,
+            pixel_storage,
+            bounds,
+            keywords,
+            properties,
+        },
+        location: location.to_string(),
+        compression,
+        byte_order,
+    })
+}
+
+fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
+    let (mut f, xml) = open_header(path)?;
+    let ParsedHeader { meta, location, compression, byte_order } = parse_header(&xml)?;
+    let (width, height, channels) = (meta.width, meta.height, meta.channels);
+    let sample_format = meta.sample_format.clone();
     let bytes_per_sample = match sample_format.as_str() {
         "Float32" => 4usize,
         "Float64" => 8,
@@ -349,7 +389,7 @@ fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
         let parts: Vec<usize> = rest.split(':').filter_map(|s| s.parse().ok()).collect();
         let (pos, size) = (parts[0], *parts.get(1).unwrap_or(&0));
         f.seek(SeekFrom::Start(pos as u64)).map_err(|e| format!("seek: {e}"))?;
-        if let Some(comp) = compression {
+        if let Some(comp) = compression.as_deref() {
             // compression="zlib:encoded:item_size"
             let mut payload = vec![0u8; size];
             f.read_exact(&mut payload).map_err(|e| format!("read block: {e}"))?;
@@ -411,21 +451,7 @@ fn read_xisf_flat(path: &Path) -> Result<(XisfMeta, Vec<f32>, usize), String> {
         }
         _ => unreachable!(),
     }
-    Ok((
-        XisfMeta {
-            width,
-            height,
-            channels,
-            sample_format,
-            color_space,
-            pixel_storage,
-            bounds,
-            keywords,
-            properties,
-        },
-        data,
-        channels,
-    ))
+    Ok((meta, data, channels))
 }
 
 /// Values written into the output header. Mirrors `save_linear_xisf` in `core/pws.py`:

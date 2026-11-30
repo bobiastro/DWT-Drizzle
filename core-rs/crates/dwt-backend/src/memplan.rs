@@ -5,19 +5,41 @@
 //! 一旦可用内存不够，进程会被系统直接杀掉（无 panic、无堆栈、日志戛然而止）。
 //!
 //! 这里把「这台机器现在还能用多少」变成一个显式的预算，再反推三个旋钮：
-//! 帧是否整栈驻留、在飞帧组数、排异统计的行带高度。没有写死的阈值 ——
-//! 同一份二进制在 8 GB 笔记本和 128 GB 工作站上都按各自预算走。
+//! 帧是否整栈驻留、在飞帧组数、排异统计的行带高度。
+//!
+//! 2.7.138-D：预算从「可用内存固定打折」改成「按本次任务的实际规模算」。
+//! 旧公式 `budget = clamp(avail*0.55, 1.5 GB, 24 GB) − 画布` 与任务规模无关：
+//! 393 帧 2× 需要 9.55 GB 帧栈 + 1 GB 画布，20 GB 可用的机器却只给 11 GB，
+//! 于是「刚好卡在驻留线上下」，稍微有点别的进程占内存就翻到落盘慢路径。
+//! 新公式先估需求，再给 25% 余量：`budget = min(0.75·avail, need·1.25)`。
+//! 够用就用够，不再人为压低；真的不够（小机器 / `--mem-budget` 手动压低）时
+//! 仍然按需求比例退到落盘 + 分带，任何配置都能跑完。
 
 /// 单帧预算下限：再省也要能放下「帧 + 权重」各一张以上。
 pub const MIN_BUDGET: u64 = 1536 * 1024 * 1024;
+/// 显式 `--mem-budget` 时的绝对地板：低于这个数连「一帧 + 画布」都放不下，
+/// 但用户明确要给一个更小的值，我们照做（只是分组退到下限）。
+pub const FLOOR_BUDGET: u64 = 512 * 1024 * 1024;
 /// 预算上限：超过这个数就没有再往上放宽的意义（24 GB 足够整栈驻留 393 帧）。
 pub const MAX_BUDGET: u64 = 24 * 1024 * 1024 * 1024;
 /// 在飞帧组数下限（再小就退化成逐帧 drizzle，并行度全丢）。
 pub const MIN_GROUPS: usize = 4;
-/// 在飞帧组数上限（与旧版固定 BATCH 一致；再大只会拖长取消响应）。
-pub const MAX_GROUPS: usize = 48;
+/// 在飞帧组数上限。批大小不影响数值（`drizzle_add_many` 的带内累加顺序只看
+/// 帧序），但每组要常驻「帧 + 权重」两张平面：48 组 × 2 × 24 MB ≈ 2.3 GB 的
+/// 工作集，是 393 帧驻留跑到 11 GB 峰值的另一半原因。12 组够撑满 12 核、
+/// 取消响应也快。
+pub const MAX_GROUPS: usize = 12;
 /// 行带高度下限。
 pub const MIN_BAND_ROWS: usize = 64;
+/// 需求估算的余量：解码/归一缓冲、`f64` 中间量、rayon 栈、系统文件缓存。
+/// 按「净需求」的 1/8 计，钳在 256 MB … 4 GB。
+pub const MARGIN_DIV: u64 = 8;
+pub const MARGIN_MIN: u64 = 256 * 1024 * 1024;
+pub const MARGIN_MAX: u64 = 4 * 1024 * 1024 * 1024;
+/// 自动模式下允许动用的可用内存上限（剩下的留给系统与其它进程）。
+pub const AVAIL_SHARE: f64 = 0.75;
+/// 需求上浮系数：估出来的 need 之外再留 25%。
+pub const NEED_SLACK: f64 = 1.25;
 
 /// 预算的来源，只用于日志。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +70,8 @@ pub struct MemPlan {
     pub avail: u64,
     /// 真正可分配给本任务的预算（字节）。
     pub budget: u64,
+    /// 按本次规模算出的需求（字节）：帧栈 + 一份权重平面 + 画布 + 余量。
+    pub need: u64,
     /// 输出画布的固定开销（两个累加器 + 计数图）。
     pub canvas: u64,
     /// 单帧字节数。
@@ -68,6 +92,7 @@ impl Default for MemPlan {
         Self {
             avail: 0,
             budget: MIN_BUDGET,
+            need: 0,
             canvas: 0,
             frame_bytes: 0,
             resident: false,
@@ -103,6 +128,21 @@ impl MemPlan {
         sys.available_memory()
     }
 
+    /// 画布固定开销（字节）：`acc` 的 num/den/cov + `sq_acc` 的 num/den/cov
+    /// 各 4 B/px，排异计数 `ncov`/`nbad` 各 4 B/px，另加 sigma 平面 4 B/px。
+    fn canvas_bytes(out_px: usize) -> u64 {
+        (out_px as u64).saturating_mul(9 * 4)
+    }
+
+    /// 需求估算：帧栈驻留 + 一份权重平面（`WeightCtx.mean`）+ 画布 + 余量。
+    fn need_bytes(n: usize, frame_bytes: u64, canvas: u64) -> u64 {
+        let stack = (n as u64).saturating_mul(frame_bytes);
+        let wplane = frame_bytes; // WeightCtx 的 mean 平面，与一帧同尺寸
+        let net = stack.saturating_add(wplane).saturating_add(canvas);
+        let margin = (net / MARGIN_DIV).clamp(MARGIN_MIN, MARGIN_MAX);
+        net.saturating_add(margin)
+    }
+
     /// 由「可用内存 + 画布尺寸 + 帧尺寸 + 帧数」反推三个旋钮。
     ///
     /// `override_mb`：`--mem-budget` / `DWT_MEM_BUDGET` 的值（MB），0 = 自动。
@@ -118,29 +158,41 @@ impl MemPlan {
         } else {
             Self::probe_available()
         };
-        // 自动模式下只敢用 55%：剩下的留给 XISF 解码、rayon 栈、系统文件缓存。
-        // 显式指定时按用户给的上限，不再打折不放大。
-        let budget = if override_mb > 0 {
-            avail.max(MIN_BUDGET)
+        Self::decide_with_avail(avail, override_mb > 0, source, out_px, frame_px, n)
+    }
+
+    /// `decide` 的纯函数版本：可用内存由调用方给出（测试与 `--mem-budget` 共用）。
+    pub fn decide_with_avail(
+        avail: u64,
+        explicit: bool,
+        source: BudgetSource,
+        out_px: usize,
+        frame_px: usize,
+        n: usize,
+    ) -> Self {
+        let canvas = Self::canvas_bytes(out_px);
+        let frame_bytes = (frame_px as u64).saturating_mul(4);
+        let need = Self::need_bytes(n, frame_bytes, canvas);
+        // 自动：够用就用够 —— 取「可用内存的 75%」与「需求 ×1.25」里小的那个。
+        // 显式指定：按用户给的上限，不再打折也不放大（这是「压到 1.5 GB」的入口）。
+        let budget = if explicit {
+            avail.max(FLOOR_BUDGET)
         } else {
-            (avail as f64 * 0.55) as u64
+            ((avail as f64 * AVAIL_SHARE) as u64).min((need as f64 * NEED_SLACK) as u64)
         }
         .clamp(MIN_BUDGET, MAX_BUDGET);
-        // 画布固定开销：两个 Acc 的 num/den/cov（各 f32）+ 排异计数图
-        // （ncov/nbad 各 u32）+ 带内 seen。按 40 B/输出像素估。
-        let canvas = (out_px as u64).saturating_mul(40);
-        let frame_bytes = (frame_px as u64).saturating_mul(4);
-        let rest = budget.saturating_sub(canvas);
-        // 2.7.136 起权重不再整栈驻留（按帧现算，只留一张 24 MB 的 mean 平面），
-        // 所以驻留只需要「一份帧」+ 画布。这是峰值从 19.4 GB 掉到 ~11 GB 的原因。
-        let resident_need = (n as u64).saturating_mul(frame_bytes);
-        let resident = resident_need > 0 && resident_need + canvas <= budget;
+        // 驻留判定用「净需求」（不含余量）：余量是给解码/线程栈留的浮动空间，
+        // 不是常驻占用，拿它当门槛会把刚好够用的机器误判成落盘。
+        let resident_net = need.saturating_sub(need / MARGIN_DIV);
+        let resident = n > 0 && resident_net <= budget;
         // 在飞组：每组「帧 + 权重」各一张（落盘路径两者都要落地缓冲）。
+        let rest = budget.saturating_sub(canvas);
         let per_group = frame_bytes.saturating_mul(2).max(1);
         let groups = ((rest / per_group) as usize).clamp(MIN_GROUPS, MAX_GROUPS);
         Self {
             avail,
             budget,
+            need,
             canvas,
             frame_bytes,
             resident,
@@ -162,13 +214,16 @@ impl MemPlan {
         self
     }
 
-    /// `[内存] 可用 21.4 GB → 预算 11.8 GB → 分带 512 行 / 排异 整幅 / 并发 48`
+    /// `[内存] 可用 20.0 GB → 需要 10.5 GB → 预算 13.2 GB（可用 75% 与需求 125% 取小）
+    /// → 分带 4408 行 / 排异 整幅 / 并发 48 / 帧驻留`
     pub fn log_line(&self) -> String {
         let gb = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
         format!(
-            "[内存] 可用 {:.1} GB → 预算 {:.1} GB → 分带 {} 行 / 排异 {} / 并发 {}{}",
+            "[内存] 可用 {:.1} GB → 需要 {:.1} GB → 预算 {:.1} GB（{}）→ 分带 {} 行 / 排异 {} / 并发 {}{}",
             gb(self.avail),
+            gb(self.need),
             gb(self.budget),
+            if self.source == BudgetSource::Auto { "可用 75% 与需求 125% 取小" } else { "手动上限" },
             self.band_rows,
             if self.rej_banded { "分带" } else { "整幅" },
             self.groups,
@@ -208,5 +263,59 @@ mod tests {
             .with_out_dims(5516, 4408);
         assert!(big.band_rows >= small.band_rows);
         assert!(small.band_rows >= MIN_BAND_ROWS);
+    }
+
+    /// 规模驱动：需求小的任务不因为「机器很大」而拿到一个虚高的预算，
+    /// 需求大的任务也不因为「可用内存打了 55% 折」而被判去落盘。
+    #[test]
+    fn budget_follows_need_not_a_fixed_share() {
+        let gb = 1024 * 1024 * 1024u64;
+        // 8 帧 × 24 MB = 192 MB 的小任务：预算被 need×1.25 拉住，不再动辄 11 GB。
+        let small =
+            MemPlan::decide_with_avail(20 * gb, false, BudgetSource::Auto, 24_000_000, 6_000_000, 8);
+        assert!(small.budget <= (small.need as f64 * NEED_SLACK) as u64 + 1);
+        assert!(small.resident);
+        // 393 帧 × 24 MB ≈ 9.5 GB：预算至少是需求的 1.25 倍 ⇒ 驻留快路径。
+        let big = MemPlan::decide_with_avail(
+            20 * gb,
+            false,
+            BudgetSource::Auto,
+            5516 * 4408,
+            2758 * 2204,
+            393,
+        );
+        assert!(big.budget >= big.need, "budget {} need {}", big.budget, big.need);
+        assert!(big.resident);
+        assert!(big.budget > MIN_BUDGET);
+        // 同一台机器、可用内存被别的东西吃掉一半：需求没变，仍然允许驻留。
+        let tight = MemPlan::decide_with_avail(
+            13 * gb,
+            false,
+            BudgetSource::Auto,
+            5516 * 4408,
+            2758 * 2204,
+            393,
+        );
+        assert!(tight.resident, "13 GB 可用时 10.5 GB 需求应当仍走驻留");
+        // 显式压到 1500 MB：落盘，仍能跑完。分组只受预算约束（这里预算够开满
+        // MAX_GROUPS，所以回不到 MIN_GROUPS —— 上限从 48 收到 12 之后，1.5 GB
+        // 的预算仍能放 13 组「帧+权重」），关键是**落盘**而不是把并行度也砍掉。
+        let low = MemPlan::decide(1500, BudgetSource::Cli, 5516 * 4408, 2758 * 2204, 393);
+        assert!(!low.resident);
+        assert_eq!(low.budget, MIN_BUDGET.max(1500 * 1024 * 1024));
+        assert!((MIN_GROUPS..=MAX_GROUPS).contains(&low.groups));
+    }
+
+    /// 需求里必须真的包含「帧栈 + 一份权重平面 + 画布 + 余量」，不是只看帧栈。
+    #[test]
+    fn need_covers_stack_weights_canvas_and_margin() {
+        let n = 100;
+        let frame_px = 6_000_000;
+        let out_px = 24_000_000;
+        let p = MemPlan::decide(16_384, BudgetSource::Cli, out_px, frame_px, n);
+        let stack = (n as u64) * 24_000_000;
+        assert!(p.need >= stack + 24_000_000 + p.canvas);
+        assert!(p.need > stack + 24_000_000 + p.canvas, "margin missing");
+        assert_eq!(p.canvas, (out_px as u64) * 36);
     }
 }

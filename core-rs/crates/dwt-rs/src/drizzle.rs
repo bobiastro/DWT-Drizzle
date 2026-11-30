@@ -464,7 +464,23 @@ fn scatter(
     let drop = Drop { ux, uy, ct: th.cos(), st: th.sin(), k, fp: 0.5 * acc.plan.s * pixfrac };
     let plan = acc.plan;
     let Acc { num, den, cov, seen, .. } = acc;
-    scatter_band(num, den, cov, seen, epoch, &plan, 0, plan.h, frame, &drop, wmap, None, cfa);
+    scatter_band(
+        num,
+        den,
+        cov,
+        seen,
+        epoch,
+        &plan,
+        0,
+        plan.h,
+        frame,
+        &drop,
+        wmap,
+        None,
+        cfa,
+        &mut [],
+        None,
+    );
 }
 
 /// Scatter every frame into `acc`, in parallel over disjoint bands of *output*
@@ -516,6 +532,8 @@ pub fn drizzle_add_many(acc: &mut Acc, frames: &[FramePlace<'_>], pixfrac: f32) 
                     f.w,
                     f.vsrc,
                     f.cfa,
+                    &mut [],
+                    None,
                 );
             }
         });
@@ -539,6 +557,8 @@ fn scatter_band(
     wmap: &[f32],
     vsrc: Option<&[f32]>,
     cfa: Option<(&[[bool; 2]; 2], usize, usize)>,
+    sq: &mut [f32],
+    sqsrc: Option<&[f32]>,
 ) {
     let ow = plan.w as i64;
     let (fp, ct, st, k) = (d.fp, d.ct, d.st, d.k);
@@ -613,10 +633,73 @@ fn scatter_band(
                         seen[q] = epoch;
                         cov[q] += 1.0;
                     }
+                    // 第二套累加器（`Σw²`，None_eff 用）：同一次遍历里顺手加进去，
+                    // 逐元素顺序与单独再跑一趟完全相同（帧序、像素序、带宽都一样）。
+                    if !sq.is_empty() {
+                        let wt2 = match sqsrc {
+                            Some(s) => s[y * fw + x] * wt,
+                            None => wt * wt,
+                        };
+                        sq[q] += wt2 * a;
+                    }
                 }
             }
         }
     }
+}
+
+/// 一趟 scatter 同时写两套累加器：`acc`（Σw·v / Σw / 覆盖数）与 `sqnum`
+/// （Σw²，给 `N_eff = den²/Σw²` 用）。原来调用方每批要跑两遍
+/// `drizzle_add_many`（第二遍把权重平面当成源图、`vsrc` 也指向它，等价于
+/// 只取 Σw²），两遍的带宽划分与遍历顺序完全相同，所以把 `sq[q] += …` 塞进
+/// 同一个内层循环，两套结果的每一位都与分开跑时相同，却省掉一整趟散点扫描。
+pub fn drizzle_add_many_sq(
+    acc: &mut Acc,
+    sqnum: &mut [f32],
+    frames: &[FramePlace<'_>],
+    pixfrac: f32,
+) {
+    let plan = acc.plan;
+    let (ow, oh) = (plan.w, plan.h);
+    if frames.is_empty() || ow == 0 || oh == 0 {
+        return;
+    }
+    let s = plan.s;
+    let nband = (rayon::current_num_threads().max(1) * 4).clamp(1, oh);
+    let bh = oh.div_ceil(nband).max(1);
+    acc.epoch = acc.epoch.wrapping_add(frames.len() as u32);
+    let Acc { num, den, cov, .. } = acc;
+    num.par_chunks_mut(bh * ow)
+        .zip(den.par_chunks_mut(bh * ow))
+        .zip(cov.par_chunks_mut(bh * ow))
+        .zip(sqnum.par_chunks_mut(bh * ow))
+        .enumerate()
+        .for_each(|(b, (((num, den), cov), sq))| {
+            let r0 = b * bh;
+            let r1 = (r0 + bh).min(oh);
+            let mut seen = vec![0u32; num.len()];
+            for (i, f) in frames.iter().enumerate() {
+                let th = f.theta.to_radians();
+                let drop = Drop { ux: f.ux, uy: f.uy, ct: th.cos(), st: th.sin(), k: f.k, fp: 0.5 * s * pixfrac };
+                scatter_band(
+                    num,
+                    den,
+                    cov,
+                    &mut seen,
+                    i as u32 + 1,
+                    &plan,
+                    r0,
+                    r1,
+                    f.img,
+                    &drop,
+                    f.w,
+                    f.vsrc,
+                    f.cfa,
+                    sq,
+                    None,
+                );
+            }
+        });
 }
 
 /// Same math as [`drizzle_add`] but gathering: for each output pixel, walk the

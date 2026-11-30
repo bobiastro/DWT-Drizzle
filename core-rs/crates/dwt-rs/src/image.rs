@@ -2,6 +2,39 @@
 //! (`numpy`/`scipy.ndimage` equivalents, implemented without external deps).
 
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 外层已经按帧并行时，把滤波器的**行内** rayon 关掉。
+///
+/// 嵌套 rayon 会把并行度吃掉：实测 12 帧星表串行 2.71 s / 并行 1.59 s（1.7×，
+/// 而不是 ~10×）——12 个外层任务各占一个 worker，再进内层 `par_chunks_mut` 就在
+/// 互相等。关掉内层之后外层 12 路是实打实的 12 路，像素结果逐位不变（行与行
+/// 之间本来就没有任何共享或归约）。
+static SEQ_FILTERS: AtomicBool = AtomicBool::new(false);
+
+/// 置真 = 后续滤波器调用只在当前线程跑行循环。
+pub fn set_seq_filters(on: bool) {
+    SEQ_FILTERS.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn seq_filters() -> bool {
+    SEQ_FILTERS.load(Ordering::Relaxed)
+}
+
+/// 逐行跑 `f`：`par` 为真走 rayon，否则原地串行，结果逐位相同。
+fn for_each_row<F>(buf: &mut [f32], w: usize, f: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync + Send,
+{
+    if seq_filters() {
+        for (y, orow) in buf.chunks_mut(w).enumerate() {
+            f(y, orow);
+        }
+    } else {
+        buf.par_chunks_mut(w).enumerate().for_each(|(y, o)| f(y, o));
+    }
+}
 
 /// Row-major single-channel float image.
 #[derive(Clone, Debug, Default)]
@@ -130,7 +163,7 @@ pub fn max_filter(src: &Img, win: usize) -> Img {
     let w = src.w;
     let h = src.h;
     let mut tmp = Img::new(w, h);
-    tmp.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut tmp.d, w, |y, orow| {
         let row = &src.d[y * w..y * w + w];
         for x in 0..w {
             let mut m = f32::NEG_INFINITY;
@@ -146,7 +179,7 @@ pub fn max_filter(src: &Img, win: usize) -> Img {
     });
     // vertical pass
     let mut out = Img::new(w, h);
-    out.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut out.d, w, |y, orow| {
         for x in 0..w {
             let mut m = f32::NEG_INFINITY;
             for k in -r..=r {
@@ -172,7 +205,7 @@ pub fn box_filter(src: &Img, win: usize) -> Img {
     let w = src.w;
     let h = src.h;
     let mut tmp = Img::new(w, h);
-    tmp.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut tmp.d, w, |y, orow| {
         for x in 0..w {
             let mut acc = 0.0f64;
             for k in -r..=r {
@@ -183,7 +216,7 @@ pub fn box_filter(src: &Img, win: usize) -> Img {
         }
     });
     let mut out = Img::new(w, h);
-    out.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut out.d, w, |y, orow| {
         for x in 0..w {
             let mut acc = 0.0f64;
             for k in -r..=r {
@@ -217,7 +250,7 @@ pub fn gaussian_filter(src: &Img, sigma: f32) -> Img {
     let w = src.w;
     let h = src.h;
     let mut tmp = Img::new(w, h);
-    tmp.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut tmp.d, w, |y, orow| {
         for x in 0..w {
             let mut acc = 0.0f64;
             for (i, kv) in k.iter().enumerate() {
@@ -228,7 +261,7 @@ pub fn gaussian_filter(src: &Img, sigma: f32) -> Img {
         }
     });
     let mut out = Img::new(w, h);
-    out.d.par_chunks_mut(w).enumerate().for_each(|(y, orow)| {
+    for_each_row(&mut out.d, w, |y, orow| {
         for x in 0..w {
             let mut acc = 0.0f64;
             for (i, kv) in k.iter().enumerate() {

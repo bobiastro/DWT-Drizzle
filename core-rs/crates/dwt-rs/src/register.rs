@@ -587,22 +587,32 @@ impl Decision {
 /// 25 % better than anything the same-side family can offer.  A frame that
 /// clears neither bar comes back with `sim: None` and a `reason`, so the caller
 /// drops it instead of forcing a 176 deg solution into the canvas.
-pub fn estimate_decided(
+/// 与 `prior` 无关的那一半：三个假设 + 留出打分 + 冠军选择 + 9 档尺度精修。
+/// 全部只依赖 `(refc, movc, max_shift, frame_wh)`，逐帧独立，所以上层可以按帧
+/// 并行预计算；`prior_theta` 只在后面那道一致性门里用得到（见 `decide_prepared`）。
+#[derive(Clone, Debug)]
+pub struct Prep {
+    pub hyps: Vec<Hypothesis>,
+    pub pick: Option<usize>,
+    pub best: Option<Sim>,
+    /// `Some(原因)`：原函数里那几种「无解」早退，原样留到 `decide_prepared` 再说。
+    pub fail: Option<String>,
+}
+
+pub fn prepare(
     refc: &[(f32, f32, f32)],
     movc: &[(f32, f32, f32)],
     max_shift: f32,
     frame_wh: (f32, f32),
-    prior_theta: Option<f32>,
-) -> Decision {
-    let prior = prior_theta.unwrap_or(0.0);
-    let empty = |reason: &str| Decision {
-        sim: None,
-        hyps: Vec::new(),
-        chosen: None,
-        reason: reason.to_string(),
+) -> Prep {
+    let fail = |reason: String, hyps: Vec<Hypothesis>| Prep {
+        hyps,
+        pick: None,
+        best: None,
+        fail: Some(reason),
     };
     if refc.len() < 8 || movc.len() < 8 {
-        return empty("星点不足（参考/目标 < 8）");
+        return fail("星点不足（参考/目标 < 8）".to_string(), Vec::new());
     }
     let (fit, hold) = split_hold(refc.len());
     // Degenerate catalogs (a handful of stars) cannot afford a holdout at all.
@@ -643,7 +653,7 @@ pub fn estimate_decided(
         push("三角", t, &mut hyps);
     }
     if hyps.is_empty() {
-        return empty("两个假设都无解");
+        return fail("两个假设都无解".to_string(), hyps);
     }
 
     // Minimum bar for a candidate to be considered at all.
@@ -655,10 +665,15 @@ pub fn estimate_decided(
             .iter()
             .max_by(|a, b| a.n_hold.cmp(&b.n_hold))
             .expect("hyps non-empty");
-        return empty(&format!(
-            "所有假设留出残差不合格（最好 {} 留出 {}/{}px）",
-            best.label, best.n_hold, fmt2(best.rms_hold)
-        ));
+        return fail(
+            format!(
+                "所有假设留出残差不合格（最好 {} 留出 {}/{}px）",
+                best.label,
+                best.n_hold,
+                fmt2(best.rms_hold)
+            ),
+            hyps,
+        );
     }
     // Winner by held-out residual, then by held-out support.
     let mut pick = usable[0];
@@ -670,6 +685,43 @@ pub fn estimate_decided(
             pick = i;
         }
     }
+
+    // Polish the winner on the full catalog, jointly over the scale family so
+    // `k` is chosen together with `theta` instead of inherited from the grid.
+    let base = hyps[pick].sim;
+    let mut best = base;
+    let mut best_score = (0usize, f32::INFINITY);
+    for i in 0..9 {
+        let k0 = 0.97 + 0.01 * i as f32;
+        let seed = Sim { k: k0, rms: 0.0, n: 0, ..base };
+        let Some(cand) = refine_sim_wide(refc, movc, seed) else { continue };
+        if !cand.k.is_finite() || cand.k < 0.97 || cand.k > 1.05 {
+            continue;
+        }
+        let (n_h, rms_h) = holdout_score(&holdc, movc, &cand, 1.2);
+        let better = rms_h < best_score.1 - 1e-4
+            || ((rms_h - best_score.1).abs() <= 1e-4 && n_h > best_score.0);
+        if better {
+            best = cand;
+            best_score = (n_h, rms_h);
+        }
+    }
+    Prep { hyps, pick: Some(pick), best: Some(best), fail: None }
+}
+
+/// `prepare` 之后串行的那一半：对上一帧（或 0）的旋转一致性门 + 最终尺度检查。
+/// 逐帧顺序调用即可复现原 `estimate_decided` 的语义与日志文本。
+pub fn decide_prepared(prep: Prep, prior_theta: Option<f32>) -> Decision {
+    let prior = prior_theta.unwrap_or(0.0);
+    let Prep { hyps, pick, best, fail } = prep;
+    if let Some(reason) = fail {
+        return Decision { sim: None, hyps, chosen: None, reason };
+    }
+    let pick = pick.expect("prepared pick");
+    let best = best.expect("prepared best");
+    let usable: Vec<usize> = (0..hyps.len())
+        .filter(|&i| hyps[i].n_hold >= 6 && hyps[i].rms_hold <= 1.5)
+        .collect();
     // Consistency gate against the previous accepted frame / reference frame.
     if wrap180(hyps[pick].sim.theta - prior).abs() > 90.0 {
         let same_side = usable
@@ -696,37 +748,34 @@ pub fn estimate_decided(
             return Decision { sim: None, hyps, chosen: None, reason };
         }
     }
-
-    // Polish the winner on the full catalog, jointly over the scale family so
-    // `k` is chosen together with `theta` instead of inherited from the grid.
-    let base = hyps[pick].sim;
-    let mut best = base;
-    let mut best_score = (0usize, f32::INFINITY);
-    for i in 0..9 {
-        let k0 = 0.97 + 0.01 * i as f32;
-        let seed = Sim { k: k0, rms: 0.0, n: 0, ..base };
-        let Some(cand) = refine_sim_wide(refc, movc, seed) else { continue };
-        if !cand.k.is_finite() || cand.k < 0.97 || cand.k > 1.05 {
-            continue;
-        }
-        let (n_h, rms_h) = holdout_score(&holdc, movc, &cand, 1.2);
-        let better = rms_h < best_score.1 - 1e-4
-            || ((rms_h - best_score.1).abs() <= 1e-4 && n_h > best_score.0);
-        if better {
-            best = cand;
-            best_score = (n_h, rms_h);
-        }
-    }
     if !best.k.is_finite() {
-        return empty("精修后尺度非有限值");
+        return Decision {
+            sim: None,
+            hyps,
+            chosen: None,
+            reason: "精修后尺度非有限值".to_string(),
+        };
     }
     if !(0.97..=1.05).contains(&best.k) {
-        return empty(&format!("尺度 {:.4} 超出先验 0.97..1.05", best.k));
+        let reason = format!("尺度 {:.4} 超出先验 0.97..1.05", best.k);
+        return Decision { sim: None, hyps, chosen: None, reason };
     }
     if best.n < 30 || best.rms > 1.2 {
-        return empty(&format!("精修失败（匹配 {} rms {:.2}px）", best.n, best.rms));
+        let reason = format!("精修失败（匹配 {} rms {:.2}px）", best.n, best.rms);
+        return Decision { sim: None, hyps, chosen: None, reason };
     }
     Decision { sim: Some(best), hyps, chosen: Some(pick), reason: String::new() }
+}
+
+/// 一次算完两半（老接口）。语义与拆分前逐字相同。
+pub fn estimate_decided(
+    refc: &[(f32, f32, f32)],
+    movc: &[(f32, f32, f32)],
+    max_shift: f32,
+    frame_wh: (f32, f32),
+    prior_theta: Option<f32>,
+) -> Decision {
+    decide_prepared(prepare(refc, movc, max_shift, frame_wh), prior_theta)
 }
 
 fn fmt2(v: f32) -> String {

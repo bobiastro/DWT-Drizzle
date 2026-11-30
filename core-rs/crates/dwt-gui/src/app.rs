@@ -1325,7 +1325,7 @@ impl DrizzleApp {
             theme::text_row(ui, "清晰度分块", &mut self.params.sharp_tiles, "0 = 全帧一个 C；K = 按 K×K 瓦片各测各的");
             theme::text_row(ui, "C 星点数", &mut self.params.c_star, "清晰度测量星点数，默认 64");
             theme::check_row(ui, "复用配准缓存", &mut self.params.cache, "跨运行复用配准结果（命中会跳过配准）");
-            theme::path_row(ui, "缓存目录", &mut self.params.cache_dir, "空 = 用户目录/.dwt-cache；也可用 DWT_CACHE_DIR", true);
+            theme::path_row(ui, "缓存目录", &mut self.params.cache_dir, "空 = 自动（素材目录下的 .dwt-cache 或已有 align-*.npz 会被直接使用）；也可用 DWT_CACHE_DIR", true);
             theme::path_row(ui, "帧缓存目录", &mut self.params.frames_dir, "可选：已归一化帧缓存目录（调参落盘用）", true);
             theme::check_row(ui, "保留帧缓存", &mut self.params.keep_frames, "调参时保留中间帧");
             theme::text_row(ui, "参考像帧数", &mut self.params.ref_k, "0 = 自动（取最锐的 8 帧）");

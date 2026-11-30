@@ -125,6 +125,38 @@ pub fn cache_enabled(requested: bool) -> bool {
     requested && std::env::var("DWT_CACHE_OFF").map(|v| v != "1").unwrap_or(true)
 }
 
+/// Auto-sniff a cache directory next to the data, so the GUI can leave the
+/// field empty: `<photos>/.dwt-cache`, then the three directory levels above
+/// it, then `<photos>` itself when it already holds Python `align-*.npz`
+/// files.  Returns the directory plus a short human reason for the log.
+pub fn sniff_cache_root(photos: &Path) -> Option<(PathBuf, String)> {
+    let own = photos.join(".dwt-cache");
+    if own.is_dir() {
+        return Some((own, "素材目录下的 .dwt-cache".to_string()));
+    }
+    for anc in photos.ancestors().skip(1).take(3) {
+        let c = anc.join(".dwt-cache");
+        if c.is_dir() {
+            return Some((c, format!("上层目录 {} 里的 .dwt-cache", anc.display())));
+        }
+    }
+    if has_align_npz(photos) {
+        return Some((photos.to_path_buf(), "素材目录里已有的 align-*.npz".to_string()));
+    }
+    None
+}
+
+fn has_align_npz(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("align-") && name.ends_with(".npz") {
+            return true;
+        }
+    }
+    false
+}
+
 // ------------------------------------------------------------ align cache ---
 
 #[derive(Clone, Debug, Default)]
@@ -141,28 +173,46 @@ impl AlignCache {
         self.ux.len()
     }
 
-    /// `<root>/align-<key>.bin` (the Python side writes `.npz`; the payload is
-    /// private to each implementation, the key and directory are shared).
+    /// `<root>/align-<key>.bin`.  Version 2 stores the full key inside the
+    /// header so a hit can never be an old answer for a different frame set or
+    /// different parameters (version 1 files are rejected outright).
     pub fn path(root: &Path, key: &str) -> PathBuf {
         root.join(format!("align-{key}.bin"))
     }
 
-    pub fn load(root: &Path, key: &str) -> Option<Self> {
+    /// `Err(reason)` explains why the on-disk record was discarded, for the
+    /// `[缓存]` log line.
+    pub fn load(root: &Path, key: &str) -> Result<Self, String> {
         let p = Self::path(root, key);
-        let b = std::fs::read(p).ok()?;
-        if b.len() < 16 || &b[..8] != b"DWTCACHE" {
-            return None;
+        let b = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => return Err("没有对应记录（首次计算）".into()),
+        };
+        if b.len() < 20 || &b[..8] != b"DWTCACHE" {
+            return Err(format!("{} 头部无效", p.display()));
         }
-        let ver = u32::from_le_bytes(b[8..12].try_into().ok()?);
-        if ver != 1 {
-            return None;
+        let ver = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        if ver != 2 {
+            return Err(format!("记录版本 {ver} 不是 2，作废重算"));
         }
-        let n = u32::from_le_bytes(b[12..16].try_into().ok()?) as usize;
-        let need = 16 + n * 17;
+        let klen = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        if b.len() < 16 + klen + 4 {
+            return Err("记录被截断，作废重算".into());
+        }
+        let stored = std::str::from_utf8(&b[16..16 + klen]).unwrap_or("");
+        if stored != key {
+            return Err(format!(
+                "键不一致（帧集合或 crop/center/limit/aligned 变了：{} ≠ {key}），作废重算",
+                &stored[..stored.len().min(8)]
+            ));
+        }
+        let mut o = 16 + klen;
+        let n = u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+        o += 4;
+        let need = o + n * 17;
         if b.len() < need {
-            return None;
+            return Err("记录载荷长度不符，作废重算".into());
         }
-        let mut o = 16;
         let mut take = |cnt: usize| -> Vec<f32> {
             let mut v = Vec::with_capacity(cnt);
             for _ in 0..cnt {
@@ -179,14 +229,16 @@ impl AlignCache {
         for i in 0..n {
             keep.push(b[o + i] != 0);
         }
-        Some(Self { ux, uy, theta, k, keep })
+        Ok(Self { ux, uy, theta, k, keep })
     }
 
     pub fn save(&self, root: &Path, key: &str) -> Result<(), String> {
         std::fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
-        let mut b = Vec::with_capacity(16 + self.n() * 17);
+        let mut b = Vec::with_capacity(20 + key.len() + self.n() * 17);
         b.extend_from_slice(b"DWTCACHE");
-        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
         b.extend_from_slice(&(self.n() as u32).to_le_bytes());
         for v in [&self.ux, &self.uy, &self.theta, &self.k] {
             for x in v.iter() {
@@ -1305,9 +1357,12 @@ mod tests {
             keep: vec![true, false],
         };
         c.save(&dir, "deadbeef").unwrap();
-        let l = AlignCache::load(&dir, "deadbeef").unwrap();
+        let l = AlignCache::load(&dir, "deadbeef").expect("hit");
         assert_eq!(l.ux, c.ux);
         assert_eq!(l.keep, c.keep);
+        // 同一个文件换一个键就是另一份几何：必须作废，不能静默用错解。
+        let stale = AlignCache::load(&dir, "feedface");
+        assert!(stale.is_err(), "键不一致时必须拒绝");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
