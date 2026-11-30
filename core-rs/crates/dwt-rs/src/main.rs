@@ -2171,12 +2171,26 @@ fn run_pipeline(    a: &Args,
     // mosaic in the probe frame's orientation (a few tenths of a degree away)
     // and shifts the whole field by tens of pixels.
     let mut canvas_img: Option<Img> = None;
+    // 画布来自 `W×H` 文本（不是参考产品）：只定栅格，不参与配准、也不激活
+    // 「参考产品固定网格」那条分支。
+    let mut size_only = false;
     let canvas: Option<(usize, usize)> = if share.is_some() {
         // Geometry comes from the shared G-channel solution.  Passing the plan
         // size here would trip the "--canvas-from needs registration" branch and
         // silently turn a mean stack into a drizzle at a different scale.
         None
     } else { match &a.canvas_from {
+        // `W×H` 文本形态：画布就是这个尺寸，不读文件、不拿它当配准参考。
+        // 与 GUI「输出网格」的同一个字段同义（`dwt_rs::canvas::canvas_spec`）。
+        Some(p) if matches!(dwt_rs::canvas::canvas_spec(p), dwt_rs::canvas::CanvasSpec::Size(..)) => {
+            let (w, h) = match dwt_rs::canvas::canvas_spec(p) {
+                dwt_rs::canvas::CanvasSpec::Size(w, h) => (w, h),
+                _ => unreachable!(),
+            };
+            println!("[画布] 输出网格 = 指定尺寸 {w}x{h}");
+            size_only = true;
+            Some((w, h))
+        }
         Some(p) => {
             let (m, mut im) = dwt_rs::xisf::read_xisf(std::path::Path::new(p))
                 .map_err(|e| format!("--canvas-from {p}: {e}"))?;
@@ -2207,7 +2221,7 @@ fn run_pipeline(    a: &Args,
     // reproduced on the same grid when the frames are actually placed with a
     // similarity transform; silently falling back to a plain mean would emit a
     // different region, which is exactly what the flag exists to prevent.
-    if canvas.is_some() && !register {
+    if canvas.is_some() && !size_only && !register {
         println!("[画布] --canvas-from 需要配准；已自动启用 --register 1");
         register = true;
     }
@@ -2231,6 +2245,14 @@ fn run_pipeline(    a: &Args,
     // `registered`）里有 WBPP 的 `.xdrz` 就自动启用。GUI 的空框同义。
     // `DWT_XDRZ_AUTO=0` 可关掉。
     let xdrz_auto: Option<String> = if a.xdrz.is_some() {
+        None
+    } else if canvas_img.is_some() {
+        // 输出网格填的是一份成品（`.xisf`）：要的是「和它同栅格」，也就是把每帧
+        // 直接对齐到那份成品的星场上。.xdrz 给的是相对 WBPP 参考帧的几何，少了
+        // 参考帧自己的朝向（实测 HFG1-3 差了 0.2° 旋转 + 十几个像素平移），
+        // 于是成品会整体错位——所以这条路上不自动加载 `.xdrz`。显式 `--xdrz`
+        // 仍然优先（上面那支），脚本要 WBPP 几何时照旧可用。
+        println!("[几何] 输出网格是参考产品：直接对齐它的栅格，跳过 .xdrz 自动加载");
         None
     } else if std::env::var("DWT_XDRZ_AUTO").map(|v| v != "0").unwrap_or(true) {
         fpaths
@@ -3213,12 +3235,36 @@ fn run_pipeline(    a: &Args,
         let plan = if let Some(sh) = share {
             sh.plan
         } else if let (Some((cw, ch)), None) = (canvas, a.geom.as_ref()) {
-            // The reference product is the grid: origin (0,0), no bbox offset,
-            // no rescale.  Shapes are identical by construction.
-            if (a.dscale - 1.0).abs() > 1e-6 {
+            // The reference product is the grid: origin (0,0), no rescale.
+            //
+            // `s` is canvas pixels per *mapped* input pixel, i.e.
+            // `(cw / native_w) / k̄`.  The division by the median registration
+            // scale matters: when the frames are registered against the reference
+            // itself (a 2x drizzle of the same field) the solution carries
+            // `k ≈ 2`, and `s` must collapse to 1 or every frame lands at double
+            // size; when they are placed from WBPP's `.xdrz` the solution is on
+            // the native grid (`k ≈ 1`) and `s = cw / native_w`.  One formula
+            // covers both, and it makes the reference raster the identity.
+            let kn = {
+                let mut k: Vec<f32> = sims
+                    .iter()
+                    .map(|v| v.k)
+                    .filter(|v| v.is_finite() && *v > 1e-3)
+                    .collect();
+                if k.is_empty() { 1.0 } else { median_of(&k) }
+            };
+            let s = (cw as f32 / w.max(1) as f32) / kn;
+            let hh = h as f32 * s * kn;
+            if (hh - ch as f32).abs() > 2.0f32.max(0.01 * ch as f32) {
+                return Err(format!(
+                    "画布 {cw}x{ch} 与素材 {w}x{h} 的宽高比不一致（按宽算高应是 {hh:.0}）"
+                ));
+            }
+            if !size_only && (a.dscale - 1.0).abs() > 1e-6 {
                 println!("[画布] --canvas-from 已固定输出网格，忽略 --drizzle-scale {}", a.dscale);
             }
-            Plan { s: 1.0, ox: 0.0, oy: 0.0, w: cw, h: ch }
+            println!("[画布] 输出网格 = {cw}x{ch}（倍率 {s:.3}，配准尺度 k̄={kn:.3}，原点 0）");
+            Plan { s, ox: 0.0, oy: 0.0, w: cw, h: ch }
         } else if register {
             Plan::new_sim(w, h, &sims, a.dscale, 1.0, canvas)
         } else {
@@ -3239,7 +3285,7 @@ fn run_pipeline(    a: &Args,
                     ));
                 }
                 println!("[画布] 参考 {}x{}，本进程包围盒 {}x{}（差 {}x{} px）", cw, ch, plan.w, plan.h, dw, dh);
-            } else {
+            } else if !size_only {
                 println!("[画布] 输出网格 = 参考 {}x{}（原点对齐参考像素）", cw, ch);
             }
         }

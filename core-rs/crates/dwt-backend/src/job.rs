@@ -381,6 +381,38 @@ pub fn stage_span(stage: &str) -> (f32, f32) {
     }
 }
 
+/// 「输出网格」单一字段的解析在 `dwt_rs::canvas`（CLI 与后端共用一份规则），
+/// 这里只做再导出，免得两处判断漂移。
+pub use dwt_rs::canvas::{CanvasSpec, canvas_spec};
+
+/// 画布像素 ÷ 素材像素。宽高比不一致时直接报错——宁可不跑，也不静默拉伸。
+fn canvas_scale(w: usize, h: usize, cw: usize, ch: usize) -> Result<f32, String> {
+    let s = w as f32 / cw.max(1) as f32;
+    let hh = ch as f32 * s;
+    if (hh - h as f32).abs() > 2.0f32.max(0.01 * h as f32) {
+        return Err(format!(
+            "输出网格 {w}×{h} 与素材 {cw}×{ch} 的宽高比不一致（按宽算高应是 {hh:.0}）"
+        ));
+    }
+    Ok(s)
+}
+
+/// sims 的中位配准尺度。几何来自 WBPP `.xdrz` 或帧间配准时 `k ≈ 1`；若某次解
+/// 是对着参考产品（已经是 2× drizzle）配的，`k ≈ 2`——画布倍率要把这部分除掉，
+/// 否则成品会是参考栅格的两倍大。
+fn median_k(sims: &[Sim]) -> f32 {
+    let mut k: Vec<f32> = sims
+        .iter()
+        .map(|s| s.k)
+        .filter(|v| v.is_finite() && *v > 1e-3)
+        .collect();
+    if k.is_empty() {
+        return 1.0;
+    }
+    k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    k[k.len() / 2]
+}
+
 /// 读一帧的像素尺寸 `(宽, 高)`，给 GUI「输出网格」自动填充用。
 ///
 /// 只读一帧，代价是一次 XISF 解码（几十毫秒量级），换来界面显示的数字
@@ -1194,14 +1226,36 @@ pub fn run_job_with_progress(
     let out_scale = if cfg.drizzle { cfg.drizzle_scale.max(1.0) } else { 1.0 };
     // Identity 1× stacks use a plain canvas; a similarity plan would add a
     // one-pixel margin and break the `stack_strip` fast path below.
+    //
+    // 「输出网格」是唯一的画布来源（2.7.137-D，与 Python `--frame` 同义）：
+    //   · 路径 ⇒ 画布=该文件的像素栅格，`ox=oy=0`、`s=宽比`，因为 sims 是以探针帧
+    //     为身份的（`k≈1`），所以这条就是把成品摆进参考栅格的第一格；
+    //   · `W×H` ⇒ 画布就是这个尺寸，`s=宽比`；
+    //   · 空 ⇒ 素材尺寸 × 输出倍率（老行为）。
     let plan = if cfg.drizzle || !cfg.aligned {
-        Plan::new_sim(cw, ch, &sims, out_scale, 1.0, None)
+        match canvas_spec(&cfg.frame) {
+            CanvasSpec::Auto => Plan::new_sim(cw, ch, &sims, out_scale, 1.0, None),
+            CanvasSpec::Size(w, h) => {
+                let s = canvas_scale(w, h, cw, ch)? / median_k(&sims);
+                Plan { s, ox: 0.0, oy: 0.0, w, h }
+            }
+            CanvasSpec::File(p) => {
+                let (rw, rh) = probe_dims(Path::new(&p))
+                    .ok_or_else(|| format!("输出网格：读不到参考文件尺寸：{p}"))?;
+                let s = canvas_scale(rw, rh, cw, ch)? / median_k(&sims);
+                Plan { s, ox: 0.0, oy: 0.0, w: rw, h: rh }
+            }
+        }
     } else {
         Plan::new(cw, ch, &[0.0], &[0.0], 1.0, 0.0)
     };
     log(&format!(
-        "[drizzle] 输出 {}×{} 倍率 {out_scale} pixfrac {}",
-        plan.w, plan.h, cfg.drizzle_pix
+        "[drizzle] 输出 {}×{} 倍率 {:.3} pixfrac {}（输出网格: {}）",
+        plan.w,
+        plan.h,
+        plan.s,
+        cfg.drizzle_pix,
+        if cfg.frame.trim().is_empty() { "自动".to_string() } else { cfg.frame.trim().to_string() }
     ));
     // 输出尺寸已知：把行带定下来（`log_line` 会重打一行带最终取值）。
     let band_changed = mem.band_rows;

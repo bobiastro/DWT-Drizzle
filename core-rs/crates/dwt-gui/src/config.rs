@@ -32,12 +32,11 @@ pub struct Params {
     pub flux_pow: String,
     pub crop_cover: String,
     pub bg_r: String,
-    /// 「输出网格」：成品尺寸文本（`5516×4408`），扫描通道时按素材尺寸 × drizzle
-    /// 倍率自动推断，跑完由实际成品回写。
+    /// 「输出网格」——唯一一个画布来源，取值二选一（见 `dwt_backend::canvas_spec`）：
+    /// `5516×4408` ⇒ 画布就是这个尺寸；XISF 路径 ⇒ 画布就是该文件的像素栅格
+    /// （等价 CLI `--frame` / `--canvas-from`，`s=1`、`ox=oy=0`）；空 ⇒ 自动。
+    /// 与 Python `gui.py` 的 `输出网格` 一一对应，界面上不再有第二个参考框。
     pub frame: String,
-    /// 彩色路径的参考 master（`--frame` → `canvas_from`）。老配置把 master 路径
-    /// 直接写在 `frame` 里，载入时搬到这里，输出网格才有位置显示尺寸。
-    pub frame_master: String,
     pub gpu: String,
     pub tune_a: String,
     pub native_1x: bool,
@@ -114,7 +113,6 @@ impl Default for Params {
             crop_cover: "0.9".into(),
             bg_r: "0".into(),
             frame: String::new(),
-            frame_master: String::new(),
             gpu: "auto".into(),
             tune_a: "10,14,20".into(),
             native_1x: false,
@@ -220,10 +218,32 @@ impl Params {
             return (Self::default(), None);
         }
         match fs::read_to_string(&path) {
-            Ok(text) => match Self::from_toml(&text) {
-                Ok(p) => (p, Some(format!("已载入设置：{}", path.display()))),
-                Err(e) => (Self::default(), Some(format!("读取 {} 失败（使用默认值）：{e}", path.display()))),
-            },
+            Ok(text) => {
+                // 2.7.137-D 合并 `frame_master` → `frame`：迁移前先把原文件原样
+                // 留一份（用户设置了什么不能被这次改动吞掉），迁移后立刻回写，
+                // 之后 `frame_master` 就不在文件里了。
+                let legacy = text
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("frame_master"));
+                match Self::from_toml(&text) {
+                    Ok(p) => {
+                        let mut note = format!("已载入设置：{}", path.display());
+                        if legacy {
+                            let bak = PathBuf::from("H:/Temp/config_pre_unify.toml");
+                            if let Some(dir) = bak.parent() {
+                                let _ = fs::create_dir_all(dir);
+                            }
+                            let _ = fs::write(&bak, text.as_bytes());
+                            note.push_str(match p.save() {
+                                Ok(_) => "（输出网格已合并参考 master，原文件备份在 H:/Temp/config_pre_unify.toml）",
+                                Err(_) => "（提示：设置未能回写，本次仍按合并后的值运行）",
+                            });
+                        }
+                        (p, Some(note))
+                    }
+                    Err(e) => (Self::default(), Some(format!("读取 {} 失败（使用默认值）：{e}", path.display()))),
+                }
+            }
             Err(e) => (Self::default(), Some(format!("读取 {} 失败（使用默认值）：{e}", path.display()))),
         }
     }
@@ -242,18 +262,20 @@ impl Params {
         let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut p = Self::default();
         p.apply_table(&table);
-        // 老配置把 master 路径写在 `frame`（输出网格）里：搬到 `frame_master`，
-        // 让输出网格空出来显示尺寸，彩色路径也不会丢参考。
-        //
-        // `frame` 的语义是「宽×高」，永远不该是路径，所以只要它像路径就清空；
-        // 早先这里还要求 `frame_master` 为空，结果两边都写着同一个路径的配置
-        // （存过一次盘就会这样）永远搬不动，界面上「输出网格」和「参考 master」
-        // 显示成同一串 xisf 路径，尺寸没处显示。
-        if looks_like_path(&p.frame) {
-            if p.frame_master.trim().is_empty() {
-                p.frame_master = p.frame.trim().to_string();
+        // 2.7.137-D：`frame_master` 这个键没了——「输出网格」一个框同时接受
+        // `宽×高` 和参考 master 路径，跟 Python 版一样只有一处填画布来源。
+        // 老配置把 master 路径单独存在 `frame_master` 里，这里并进 `frame`：
+        //   · `frame` 已经是路径 ⇒ 保留它（用户最近一次填的就是它）；
+        //   · 否则 `frame_master` 非空 ⇒ 路径优先，搬进 `frame`（路径能对齐
+        //     WBPP 参考栅格，`5516×4408` 只是同一件事的手抄版）；
+        //   · 两者都空 ⇒ 留空（自动）。
+        if !looks_like_path(&p.frame) {
+            if let Some(toml::Value::String(old)) = table.get("frame_master") {
+                let old = old.trim();
+                if !old.is_empty() {
+                    p.frame = old.to_string();
+                }
             }
-            p.frame = String::new();
         }
         Ok(p)
     }
@@ -274,7 +296,7 @@ impl Params {
                 None => d,
             }
         };
-        let str_fields: [(&str, &mut String); 50] = [
+        let str_fields: [(&str, &mut String); 49] = [
             ("photos", &mut self.photos),
             ("out", &mut self.out),
             ("tag", &mut self.tag),
@@ -296,7 +318,6 @@ impl Params {
             ("crop_cover", &mut self.crop_cover),
             ("bg_r", &mut self.bg_r),
             ("frame", &mut self.frame),
-            ("frame_master", &mut self.frame_master),
             ("gpu", &mut self.gpu),
             ("tune_a", &mut self.tune_a),
             ("cache_dir", &mut self.cache_dir),
@@ -400,7 +421,6 @@ impl Params {
         put_s("crop_cover", &self.crop_cover);
         put_s("bg_r", &self.bg_r);
         put_s("frame", &self.frame);
-        put_s("frame_master", &self.frame_master);
         put_s("gpu", &self.gpu);
         put_s("tune_a", &self.tune_a);
         put_s("cache_dir", &self.cache_dir);
@@ -481,13 +501,10 @@ impl Params {
         // 0 = 自动：后端探测可用内存后自己定预算。
         c.mem_budget = usizev(&self.mem_budget, 0) as u64;
         c.gpu = self.gpu.clone();
-        // 只有路径形态的值才是彩色路径的 `canvas_from`；`5516×4408` 这种尺寸文本
-        // 是界面显示值，不能当路径喂给后端（单色管线本来也不消费它）。
-        c.frame = if looks_like_path(&self.frame) {
-            self.frame.trim().to_string()
-        } else {
-            self.frame_master.trim().to_string()
-        };
+        // 「输出网格」原样交给后端，由 `dwt_backend::canvas_spec` 一处解析：
+        // 空 = 自动、`W×H` = 画布尺寸、其它 = 参考文件路径。GUI 不再做第二套判断，
+        // 否则界面显示和真正用的画布又会分叉（2.7.136-D 双框错位就是这么来的）。
+        c.frame = self.frame.trim().to_string();
         c.crop_cover = f32v(&self.crop_cover, "自动裁边")?;
         c.native_1x = self.native_1x;
         c.bgdeg = i32v(&self.bgdeg, 1);
@@ -725,6 +742,60 @@ mod tests {
         let q = Params::from_toml(&text).unwrap();
         assert_eq!(q.cfa_debayer, "vng");
         assert_eq!(q.job_config().unwrap().cfa_debayer, "vng");
+    }
+
+    /// 2.7.137-D：「输出网格」一个框同时接受 `宽×高` 和参考 master 路径，
+    /// `frame_master` 这个键彻底消失。老配置里两条都写着时路径优先搬进单字段。
+    #[test]
+    fn legacy_frame_master_folds_into_frame() {
+        // 用户真实配置的形态：frame = 尺寸、frame_master = 路径。
+        let old = r#"
+frame = "5516×4408"
+frame_master = 'G:\HFG1-3\master3\master\masterLight_BIN-1_2758x2204_EXPOSURE-1200.00s_FILTER-O_mono_drizzle_2x.xisf'
+photos = 'G:\HFG1-3\master3\calibrated'
+"#;
+        let p = Params::from_toml(old).unwrap();
+        assert!(p.frame.ends_with("_drizzle_2x.xisf"), "路径没搬进 frame：{}", p.frame);
+        assert_eq!(p.photos, r"G:\HFG1-3\master3\calibrated", "别的字段不能丢");
+        // 落盘后不再写 frame_master，且 frame 仍是那条路径。
+        let text = p.to_toml().unwrap();
+        assert!(!text.contains("frame_master"), "{text}");
+        assert!(text.contains("_drizzle_2x.xisf"), "{text}");
+
+        // frame 本身就是路径 ⇒ 原样保留（哪怕 frame_master 有别的值）。
+        let both = p.to_toml().unwrap();
+        let q = Params::from_toml(&both).unwrap();
+        assert_eq!(q.frame, p.frame);
+
+        // 两者都空 ⇒ 留空（自动）。
+        let empty = Params::from_toml("frame = \"\"").unwrap();
+        assert_eq!(empty.frame, "");
+        // 只有 frame_master ⇒ 搬过来。
+        let only = Params::from_toml("frame_master = 'D:/x/masterLight_a_drizzle_2x.xisf'").unwrap();
+        assert_eq!(only.frame, "D:/x/masterLight_a_drizzle_2x.xisf");
+    }
+
+    /// 单一字段原样进 `JobConfig`：尺寸形态给尺寸，路径形态给路径，空给空。
+    /// 解析只发生在 `dwt_rs::canvas`，GUI 不再自己判断一遍。
+    #[test]
+    fn frame_field_is_passed_through_verbatim() {
+        for (raw, want) in [
+            ("5516×4408", "5516×4408"),
+            (r"G:\HFG1-3\master3\master\masterLight_BIN-1_2758x2204_EXPOSURE-1200.00s_FILTER-O_mono_drizzle_2x.xisf", r"G:\HFG1-3\master3\master\masterLight_BIN-1_2758x2204_EXPOSURE-1200.00s_FILTER-O_mono_drizzle_2x.xisf"),
+            ("", ""),
+        ] {
+            let mut p = Params::default();
+            p.frame = raw.into();
+            assert_eq!(p.job_config().unwrap().frame, want, "{raw}");
+        }
+        // 同一个字符串在两种解析里必须互斥：尺寸 ∉ 路径，路径 ∉ 尺寸。
+        use dwt_backend::{CanvasSpec, canvas_spec};
+        assert_eq!(canvas_spec("5516×4408"), CanvasSpec::Size(5516, 4408));
+        assert!(matches!(
+            canvas_spec("G:/x/masterLight_a_drizzle_2x.xisf"),
+            CanvasSpec::File(_)
+        ));
+        assert_eq!(canvas_spec("  "), CanvasSpec::Auto);
     }
 
     /// 老配置里的 `superpixel` 必须落到 bilinear：它已经不在下拉里，原样留着

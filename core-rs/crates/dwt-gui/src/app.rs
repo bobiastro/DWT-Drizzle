@@ -568,7 +568,23 @@ impl DrizzleApp {
                 self.push(out_line, LogKind::Ok);
                 // 界面显示的「输出网格」必须等于实际成品尺寸：写一个数就得出来同一个数。
                 let actual = format!("{}×{}", job.width, job.height);
-                if self.params.frame.trim() != actual {
+                // 「输出网格」里若是参考文件路径，那是画布来源，不能改成尺寸文本
+                // （改了下次就跑不回这个栅格）。
+                if crate::config::looks_like_path(&self.params.frame) {
+                    let (rw, rh) = dwt_backend::probe_dims(Path::new(self.params.frame.trim()))
+                        .unwrap_or((job.width, job.height));
+                    if (rw, rh) != (job.width, job.height) {
+                        self.push(
+                            format!(
+                                "[网格] 参考 {} 是 {rw}×{rh}，实际成品 {}×{}",
+                                self.params.frame.trim(),
+                                job.width,
+                                job.height
+                            ),
+                            LogKind::Warn,
+                        );
+                    }
+                } else if self.params.frame.trim() != actual {
                     if self.grid_manual {
                         self.push(
                             format!(
@@ -650,45 +666,53 @@ impl DrizzleApp {
     ///
     /// 规则：手工改过的值不覆盖，**除非**当前为空（空 = 恢复自动）。
     fn autofill_from_scan(&mut self, root: &Path, first_for: &BTreeMap<String, PathBuf>) {
-        // ① 输出网格 = 最大通道首帧尺寸 × drizzle 倍率（未开 drizzle 即 1×）。
+        // ① 输出网格：优先填探测到的 `masterLight*_drizzle_*` 参考路径——画布=该文件
+        //    栅格，成品与 WBPP 摆位一致（这正是用户在 Python 版里做的事）；没有参考
+        //    才退回「素材尺寸 × drizzle 倍率」。
         let base = self
             .channels
             .first()
             .and_then(|(name, _)| first_for.get(name))
             .cloned();
-        if let Some(p) = base {
-            if let Some((w, h)) = dwt_backend::probe_dims(&p) {
-                let mult = if self.params.drizzle {
-                    self.params.scale.trim().parse::<f32>().unwrap_or(2.0)
-                } else {
-                    1.0
-                };
-                let nw = ((w as f32) * mult).round() as usize;
-                let nh = ((h as f32) * mult).round() as usize;
-                let grid = format!("{nw}×{nh}");
-                if self.params.frame.trim().is_empty() || !self.grid_manual {
-                    if self.params.frame != grid {
-                        self.params.frame = grid.clone();
-                        self.push(
-                            format!("[网格] 自动推断输出网格 {grid}（素材 {w}×{h} × {mult}）"),
-                            LogKind::Ok,
-                        );
-                    }
-                } else {
-                    self.push(
-                        format!(
-                            "[网格] 保留手填输出网格 {}（自动值 {grid}）",
-                            self.params.frame.trim()
-                        ),
-                        LogKind::Dim,
-                    );
-                }
-            } else {
+        let mult = if self.params.drizzle {
+            self.params.scale.trim().parse::<f32>().unwrap_or(2.0)
+        } else {
+            1.0
+        };
+        let grid = base.and_then(|p| dwt_backend::probe_dims(&p)).map(|(w, h)| {
+            (
+                ((w as f32) * mult).round() as usize,
+                ((h as f32) * mult).round() as usize,
+            )
+        });
+        let grid_txt = grid.map(|(w, h)| format!("{w}×{h}")).unwrap_or_default();
+        let cur = self.params.frame.trim().to_string();
+        let out_dir = self.params.out.clone();
+        let auto_ok = cur.is_empty() || !self.grid_manual;
+        if crate::config::looks_like_path(&cur) && !self.grid_manual {
+            // 迁移来的/上次填的参考路径：保住它，比自动推断的尺寸更精确。
+            self.push(format!("[网格] 保留输出网格里的参考 {cur}"), LogKind::Dim);
+        } else if !auto_ok {
+            self.push(
+                format!("[网格] 保留手填输出网格 {cur}（自动值 {grid_txt}）"),
+                LogKind::Dim,
+            );
+        } else if let Some(master) = find_drizzle_master(root, &out_dir) {
+            let s = master.display().to_string();
+            if self.params.frame != s {
+                self.params.frame = s.clone();
+                self.push(format!("[网格] 自动填参考栅格 {s}"), LogKind::Ok);
+            }
+        } else if grid.is_some() {
+            if self.params.frame != grid_txt {
+                self.params.frame = grid_txt.clone();
                 self.push(
-                    format!("[网格] 读不到首帧尺寸，输出网格保持 {}", self.params.frame.trim()),
-                    LogKind::Warn,
+                    format!("[网格] 自动推断输出网格 {grid_txt}（素材 × {mult}）"),
+                    LogKind::Ok,
                 );
             }
+        } else if cur.is_empty() {
+            self.push("[网格] 读不到首帧尺寸，输出网格留空走自动", LogKind::Warn);
         }
 
         // ② 几何目录：与后端同一条自动发现（`feat::find_xdrz_dir`）。
@@ -1120,26 +1144,20 @@ impl DrizzleApp {
                 "点「扫描通道」会按 素材尺寸 × drizzle 倍率 推断输出网格，并按 WBPP 的摆放自动找几何目录与彩机参考目录。手改过的项不再被扫描覆盖（清空后恢复自动）。",
             );
             ui.add_space(4.0);
+            // 只有一个画布来源，跟 Python 版 `输出网格` 一样：填 `宽×高` 就直接用
+            // 这个尺寸，填 XISF 路径就用该文件的像素栅格（等价 `--frame` /
+            // `--canvas-from`）。空 = 自动（素材尺寸 × 倍率）。
             let f0 = self.params.frame.clone();
             theme::path_row(
                 ui,
                 "输出网格",
                 &mut self.params.frame,
-                "成品宽×高，如 5516×4408；扫描时自动填成 素材尺寸×倍率",
+                "填 宽×高（如 5516×4408）或参考 master 的 .xisf 路径；空 = 素材尺寸×倍率",
                 false,
             );
             if self.params.frame != f0 {
                 self.grid_manual = true;
             }
-            // 彩色路径的参考 master（`--frame`/`canvas_from`）。老配置把路径写在
-            // 「输出网格」里，载入时已搬到这一格，尺寸才有地方显示。
-            theme::path_row(
-                ui,
-                "参考 master",
-                &mut self.params.frame_master,
-                "彩色输出网格的来源文件（可留空）；留空时彩色路径按素材自动定网格",
-                false,
-            );
             let x0 = self.params.xdrz.clone();
             theme::path_row(
                 ui,
@@ -2000,6 +2018,57 @@ fn collect_xisf(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// 找 WBPP 的参考 master：`masterLight*_drizzle_*.xisf`（大小写不敏感）。
+///
+/// 看这几个目录（都不递归）：输出目录 → 素材目录 → 素材目录的 `master/` 子目录 →
+/// 素材目录的上级。命中多份时优先 `_drizzle_2x`，其次最新的那份。
+///
+/// 存在的意义：这份 master 就是用户想对齐的栅格。填它的路径比填一个手抄的
+/// `宽×高` 更不容易错（宽高、朝向、原点全都跟着文件走）。
+fn find_drizzle_master(root: &Path, out: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let out = out.trim();
+    if !out.is_empty() {
+        dirs.push(PathBuf::from(out));
+    }
+    dirs.push(root.to_path_buf());
+    dirs.push(root.join("master"));
+    if let Some(up) = root.parent() {
+        dirs.push(up.to_path_buf());
+        dirs.push(up.join("master"));
+    }
+    dirs.dedup();
+
+    let mut hits: Vec<(u8, std::time::SystemTime, PathBuf)> = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_ref = name.starts_with("masterlight")
+                && name.contains("_drizzle_")
+                && name.ends_with(".xisf");
+            if !is_ref {
+                continue;
+            }
+            let rank = if name.contains("_drizzle_2x") { 1 } else { 0 };
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if hits.iter().any(|(_, _, q)| q == &p) {
+                continue;
+            }
+            hits.push((rank, mtime, p));
+        }
+        if !hits.is_empty() {
+            break;
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    hits.into_iter().next().map(|(_, _, p)| p)
 }
 
 fn filter_of(path: &Path) -> Option<String> {
