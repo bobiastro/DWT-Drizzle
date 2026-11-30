@@ -244,8 +244,15 @@ impl Params {
         p.apply_table(&table);
         // 老配置把 master 路径写在 `frame`（输出网格）里：搬到 `frame_master`，
         // 让输出网格空出来显示尺寸，彩色路径也不会丢参考。
-        if looks_like_path(&p.frame) && p.frame_master.trim().is_empty() {
-            p.frame_master = p.frame.trim().to_string();
+        //
+        // `frame` 的语义是「宽×高」，永远不该是路径，所以只要它像路径就清空；
+        // 早先这里还要求 `frame_master` 为空，结果两边都写着同一个路径的配置
+        // （存过一次盘就会这样）永远搬不动，界面上「输出网格」和「参考 master」
+        // 显示成同一串 xisf 路径，尺寸没处显示。
+        if looks_like_path(&p.frame) {
+            if p.frame_master.trim().is_empty() {
+                p.frame_master = p.frame.trim().to_string();
+            }
             p.frame = String::new();
         }
         Ok(p)
