@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::framestore::FrameStore;
-use crate::memplan::{BudgetSource, MemPlan};
+use crate::memplan::{self, BudgetSource, MemPlan};
 
 use dwt_rs::bggrad;
 use dwt_rs::cfa;
@@ -889,8 +889,32 @@ pub fn run_job_with_progress(
     };
     let out_scale = if cfg.drizzle { cfg.drizzle_scale.max(1.0) } else { 1.0 };
     let out_px_est = ((cw as f64 * ch as f64) * (out_scale as f64 * out_scale as f64)) as usize;
-    let mut mem = MemPlan::decide(budget_mb, bsrc, out_px_est, cw * ch, selected.len());
+    // psfmatch 的额外瞬时预留：批缓冲 `BATCH` 帧 + 一帧中继 + 一帧读盘兜底。
+    // 不随 `n_frames` 增长（逐帧现算，不物化整栈核/整栈模糊帧），但必须计入
+    // `need`，否则预算会在「帧驻留」判定上和真实峰值打架。
+    let psf_extra = if cfg.kernel == "psfmatch" || cfg.kernel == "psf" {
+        ((memplan::MAX_GROUPS as u64) + 2).saturating_mul((cw * ch) as u64 * 4)
+    } else {
+        0
+    };
+    let mut mem = MemPlan::decide_extra(
+        budget_mb,
+        bsrc,
+        out_px_est,
+        cw * ch,
+        selected.len(),
+        psf_extra,
+    );
     log(&mem.log_line());
+    let peak_gb = mem.peak_estimate(cw * ch) as f64 / (1024.0 * 1024.0 * 1024.0);
+    let avail_gb = mem.avail as f64 / (1024.0 * 1024.0 * 1024.0);
+    log(&format!(
+        "[内存] 预计峰值 {:.1} GB / 可用 {:.1} GB（{}{}）",
+        peak_gb,
+        avail_gb,
+        if mem.resident { "帧驻留" } else { "帧落盘，逐帧流式" },
+        if psf_extra > 0 { "，psfmatch 逐帧现算" } else { "" }
+    ));
     let mut frames: Frames = if mem.resident {
         Frames::Resident(Vec::with_capacity(selected.len()))
     } else {
@@ -1699,7 +1723,15 @@ pub fn run_job_with_progress(
         cfg.r_k,
     );
     if cfg.r_blur > 0.0 {
+        // 「R 场平滑」：σ ≤ 0 视为不平滑（`validate` 已挡掉负数/NaN），
+        // 这里把实际生效的值写进日志，避免用户以为开了其实没开。
+        let before = rfield_img.d.iter().copied().fold(0.0f32, f32::max);
         rfield_img = image::gaussian_filter(&rfield_img, cfg.r_blur);
+        let after = rfield_img.d.iter().copied().fold(0.0f32, f32::max);
+        log(&format!(
+            "[R 场] 平滑 σ={:.2}px 已应用（R 场峰值 {:.4} → {:.4}）",
+            cfg.r_blur, before, after
+        ));
     }
     progress(JobProgress {
         stage: "R 场".into(),
@@ -2076,17 +2108,42 @@ let plan = if cfg.drizzle || !cfg.aligned {
         clk.lap("排异:主");
         // Python `kernel='psfmatch'`：按 PSF 目标把每帧核换成更宽的高斯
         // （drizzle.py:2032-2130 / `_psfmatch_blur`），只在 drizzle 路径生效。
-        let pm_frames: Option<Vec<Img>> = if cfg.kernel == "psfmatch" || cfg.kernel == "psf" {
-            let v = dwt_rs::pws::psfmatch_frames(
-                whole_stack(&mut whole, &frames),
-                &fwhms,
-                plan.s,
-                cfg.psf_target,
-            );
-            if v.is_some() {
-                log(&format!("[核] psfmatch：目标 {} 百分位", cfg.psf_target));
+        //
+        // 这里以前是 `psfmatch_frames(whole_stack(...), ...)` —— 先把
+        // 整个帧栈 clone 一份（393 帧 × 24 MB ≈ 9.5 GB）当参数，再拿回**又一整份**
+        // 模糊后的帧（再 9.5 GB）。在 392 帧 / 5516×4408 / 32 GB 机器上，
+        // 「驻留帧栈 9.5 GB + whole 9.5 GB + pm 9.5 GB」直接把进程顶到 ~29 GB，
+        // 系统在 psfmatch 返回前就把它终结了：没有 panic、没有退出码，日志停在
+        // `[排异] 画布锚 …` 之后、`[核] psfmatch …` 之前 —— 正是用户看到的三次闪退。
+        //
+        // 现在只预计算每帧的标量额外 σ（几百字节），模糊在叠加的批循环里
+        // **逐帧现算**写进一块可复用的批缓冲（`BATCH × 一帧`，12 × 24 MB ≈ 0.3 GB），
+        // 峰值与 `n_frames` 无关。数值与整栈版逐位相同：同一个 `gaussian_blur_xy`、
+        // 同一边界、同一次「帧 → 模糊 → drizzle」顺序。
+        let pm_extra: Option<Vec<f32>> = if cfg.kernel == "psfmatch" || cfg.kernel == "psf" {
+            match dwt_rs::pws::psfmatch_extra_sigma(&fwhms, plan.s, cfg.psf_target) {
+                Some(v) if v.iter().any(|e| *e > 0.05) => {
+                    let n_blur = v.iter().filter(|e| **e > 0.05).count();
+                    let max_e = v.iter().copied().filter(|e| *e > 0.05).fold(0.0f32, f32::max);
+                    log(&format!(
+                        "[核] psfmatch：目标 {} 百分位，{} 帧额外模糊（最大 σ_src {:.3}px），逐帧现算（批 {} 帧 = {:.0} MB 缓冲）",
+                        cfg.psf_target,
+                        n_blur,
+                        max_e,
+                        BATCH,
+                        (BATCH as f64) * (cw as f64) * (ch as f64) * 4.0 / (1024.0 * 1024.0)
+                    ));
+                    Some(v)
+                }
+                Some(_) => {
+                    log("[核] psfmatch：额外 σ 全 ≤0.05px，退回 box 核");
+                    None
+                }
+                None => {
+                    log("[核] psfmatch：无法定出目标 PSF（有效 FWHM 帧 <4 / 目标 σ 退化），退回 box 核");
+                    None
+                }
             }
-            v
         } else {
             None
         };
@@ -2104,14 +2161,33 @@ let plan = if cfg.drizzle || !cfg.aligned {
         // 帧不再预分配缓冲：驻留时直接借 `frames`（零拷贝），落盘时按帧读进
         // 一个临时 `Img`（FRef 持有它，本批结束即释放）。只有权重需要落地缓冲。
         let mut batch_w: Vec<Img> = (0..bcap).map(|_| Img::new(cw, ch)).collect();
+        // psfmatch 的批缓冲：`BATCH` 帧，跨批复用（不随 n_frames 增长）。
+        let mut pm_buf: Vec<Img> = if pm_extra.is_some() {
+            (0..bcap).map(|_| Img::new(cw, ch)).collect()
+        } else {
+            Vec::new()
+        };
         for (batch, i0) in (0..nf).step_by(BATCH).enumerate() {
             check_cancel(cancel)?;
             let i1 = (i0 + BATCH).min(nf);
             let nb = i1 - i0;
-            // 本批的帧视图：驻留 → 借用；落盘 → 读盘；psfmatch → 借用替换帧。
+            // 本批的帧视图：驻留 → 借用；落盘 → 读盘；psfmatch → 先逐帧模糊进
+            // 批缓冲，再借缓冲（不物化整栈核/整栈模糊帧）。
+            if let Some(ex) = pm_extra.as_ref() {
+                for b in 0..nb {
+                    let i = i0 + b;
+                    let sigma = ex[i];
+                    if sigma > 0.05 {
+                        let src = frames.get(i);
+                        dwt_rs::pws::gaussian_blur_xy_into(&src, sigma, &mut pm_buf[b]);
+                    } else {
+                        frames.load_into(i, &mut pm_buf[b].d)?;
+                    }
+                }
+            }
             let views: Vec<FRef<'_>> = (i0..i1)
-                .map(|i| match pm_frames.as_ref() {
-                    Some(pm) => FRef::B(&pm[i]),
+                .map(|i| match pm_extra.as_ref() {
+                    Some(_) => FRef::B(&pm_buf[i - i0]),
                     None => frames.get(i),
                 })
                 .collect();
@@ -3050,6 +3126,21 @@ fn validate(cfg: &JobConfig) -> Result<(), String> {
     if !cfg.a.is_finite() || cfg.a <= 0.0 {
         return Err("清晰度 A 必须大于 0".into());
     }
+    // R 场平滑：0=不平滑，>0 合法，<0 与 NaN/∞ 直接拒绝。
+    // 以前这里没有校验，负数会一路传到 `gaussian_filter`（σ<0 被当成 clone，
+    // 表面无害但参数被静默当 0），NaN 则让半径算成 0 后走空核 —— 与其静默
+    // 吞掉，不如在开跑前报清楚。
+    if !cfg.r_blur.is_finite() || cfg.r_blur < 0.0 {
+        return Err(format!(
+            "R 场平滑必须 ≥0（0=不平滑，单位 px）：收到 {}",
+            cfg.r_blur
+        ));
+    }
+    // 叠加核：只认 box / psfmatch（psf 是 psfmatch 的旧别名）。
+    let k = cfg.kernel.trim().to_ascii_lowercase();
+    if !matches!(k.as_str(), "box" | "psfmatch" | "psf") {
+        return Err(format!("未知叠加核：{}（支持 box / psfmatch）", cfg.kernel));
+    }
     Ok(())
 }
 
@@ -3222,5 +3313,81 @@ mod tests {
     fn center_parser_accepts_comma_and_x() {
         assert_eq!(parse_center("100, 200"), Some((100.0, 200.0)));
         assert_eq!(parse_center("100x200"), Some((100.0, 200.0)));
+    }
+
+    fn cfg_for_validate() -> JobConfig {
+        let tmp = std::env::temp_dir();
+        let mut c = JobConfig::default();
+        c.photos = tmp.to_string_lossy().into_owned();
+        c.out = tmp.to_string_lossy().into_owned();
+        c
+    }
+
+    /// 「R 场平滑」域校验：0=不平滑（合法），>0 合法，<0 / NaN / ∞ 开跑前报错。
+    #[test]
+    fn validate_rejects_bad_r_blur() {
+        let mut c = cfg_for_validate();
+        for ok in [0.0f32, 1.0, 0.5, 4.0] {
+            c.r_blur = ok;
+            assert!(validate(&c).is_ok(), "r_blur={ok} 应合法");
+        }
+        for bad in [-1.0f32, -0.001, f32::NAN, f32::INFINITY] {
+            c.r_blur = bad;
+            let e = validate(&c).expect_err("r_blur 非法值必须报错");
+            assert!(e.contains("R 场平滑"), "错误信息要说清楚是哪一项：{e}");
+        }
+    }
+
+    /// 叠加核只认 box / psfmatch（psf 别名），其它拼写开跑前报错，
+    /// 不许静默退回 box —— 那会让用户以为 psfmatch 生效了。
+    #[test]
+    fn validate_rejects_unknown_kernel() {
+        let mut c = cfg_for_validate();
+        c.kernel = "psfmatch".into();
+        assert!(validate(&c).is_ok());
+        c.kernel = "PSF".into();
+        assert!(validate(&c).is_ok(), "大小写不敏感");
+        c.kernel = "box".into();
+        assert!(validate(&c).is_ok());
+        c.kernel = "wiener".into();
+        let e = validate(&c).expect_err("未知核必须报错");
+        assert!(e.contains("叠加核"), "{e}");
+    }
+
+    /// psfmatch 的瞬时预留必须进 `need`：同样帧数下，启用 psfmatch 的
+    /// 需求估算要更大，且峰值预估不得低于画布本身。
+    #[test]
+    fn memplan_counts_psfmatch_scratch() {
+        let (frame_px, out_px, n) = (2758 * 2204, 5516 * 4408, 392);
+        let plain = MemPlan::decide_with_avail(
+            20 << 30,
+            false,
+            BudgetSource::Auto,
+            out_px,
+            frame_px,
+            n,
+        );
+        let extra = ((memplan::MAX_GROUPS as u64) + 2) * (frame_px as u64 * 4);
+        let with_psf = MemPlan::decide_with_avail_extra(
+            20 << 30,
+            false,
+            BudgetSource::Auto,
+            out_px,
+            frame_px,
+            n,
+            extra,
+        );
+        assert_eq!(with_psf.extra, extra);
+        assert!(
+            with_psf.need > plain.need,
+            "psfmatch 的批缓冲必须计入 need：{} vs {}",
+            with_psf.need,
+            plain.need
+        );
+        assert!(
+            with_psf.need - plain.need >= extra,
+            "差额至少等于预留本身（还要含余量）"
+        );
+        assert!(with_psf.peak_estimate(frame_px) >= with_psf.canvas);
     }
 }

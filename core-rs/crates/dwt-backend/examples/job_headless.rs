@@ -55,7 +55,33 @@ fn main() {
             "cfa" => cfg.cfa = s(val),
             "cfa_debayer" => cfg.cfa_debayer = s(val),
             "rej_mode" => cfg.rej_mode = s(val),
+            "rej_z" => cfg.rej_z = b(val),
             "kernel" => cfg.kernel = s(val),
+            // 2.7.140-D 起 GUI 的高级页参数（复现「R 场平滑 + psfmatch」必需）
+            "r_blur" => cfg.r_blur = n(val),
+            "psf_target" => cfg.psf_target = n(val),
+            "rej_gate" => cfg.rej_gate = n(val),
+            "max_share" => cfg.max_share = n(val),
+            "detail_snr" => cfg.detail_snr = n(val),
+            "b" => cfg.b = n(val),
+            "bgdeg" => cfg.bgdeg = val.as_i64().unwrap_or(1) as i32,
+            "bg_r" => cfg.bg_r = n(val),
+            "env_win_mult" => cfg.env_win_mult = n(val),
+            "env_eps" => cfg.env_eps = n(val),
+            "env_p" => cfg.env_p = n(val),
+            "star_grow_pct" => cfg.star_grow_pct = n(val),
+            "r_mode" => cfg.r_mode = s(val),
+            "r_win" => cfg.r_win = n(val),
+            "r_k" => cfg.r_k = n(val),
+            "r_floor" => cfg.r_floor = n(val),
+            "sharp_tiles" => cfg.sharp_tiles = val.as_u64().unwrap_or(0) as usize,
+            "sharp_w" => cfg.sharp_w = n(val),
+            "flux_pow" => cfg.flux_pow = n(val),
+            "two_pass" => cfg.two_pass = b(val),
+            "ln" => cfg.ln = b(val),
+            "match_path" => cfg.match_path = s(val),
+            "match_scale" => cfg.match_scale = b(val),
+            "keep_frames" => cfg.keep_frames = b(val),
             "dump_sims" => {}
             other => panic!("unknown cfg key {other}"),
         }
@@ -73,6 +99,9 @@ fn main() {
         }
     }
     let dump_sims = obj.get("dump_sims").and_then(|x| x.as_str()).map(|p| p.to_string());
+    // RSS 采样：`DWT_RSS_LOG=<path>` 时每 200 ms 追加一行 `ms,rss_mb`。
+    // 进程被系统在分配失败时终结也不会丢数据 —— 最后一行就是死亡前的 RSS。
+    let rss_peak = start_rss_sampler();
     let started = std::time::Instant::now();
     let out_dir = cfg.out.clone();
     let r = dwt_backend::run_job(&cfg, |line| {
@@ -82,15 +111,18 @@ fn main() {
     });
     match r {
         Ok(res) => {
+            let peak_mb = rss_peak.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / (1024.0 * 1024.0);
             println!(
-                "[headless] ok path={} {}x{} frames={} reject={:.4} elapsed={:.1}s wall={:.1}s",
+                "[headless] ok path={} {}x{} frames={} reject={:.4} elapsed={:.1}s wall={:.1}s peak_rss={:.2} GB",
                 res.image_path,
                 res.width,
                 res.height,
                 res.frames,
                 res.reject_rate,
                 res.elapsed_secs,
-                started.elapsed().as_secs_f32()
+                started.elapsed().as_secs_f32(),
+                peak_mb / 1024.0
             );
             if let Some(p) = dump_sims {
                 let _ = std::fs::write(p, format!("{}\n", out_dir));
@@ -114,4 +146,42 @@ fn n(v: &serde_json::Value) -> f32 {
 }
 fn b(v: &serde_json::Value) -> bool {
     v.as_bool().unwrap_or(false)
+}
+
+/// 后台采样本进程 RSS（字节），峰值写回 `AtomicU64`。
+///
+/// 每 200 ms 把 `毫秒,RSS_MB` 追加到 `DWT_RSS_LOG` 指定的文件并 flush ——
+/// 崩溃/被杀时文件里最后一行就是死亡瞬间的驻留内存，无需事后推算。
+fn start_rss_sampler() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let peak = std::sync::Arc::new(AtomicU64::new(0));
+    let Ok(path) = std::env::var("DWT_RSS_LOG") else {
+        return peak;
+    };
+    let p2 = peak.clone();
+    std::thread::spawn(move || {
+        let pid = sysinfo::Pid::from_u32(std::process::id());
+        let mut file = std::fs::File::create(&path).ok();
+        let t0 = std::time::Instant::now();
+        loop {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            if let Some(p) = sys.process(pid) {
+                let mem = p.memory();
+                let _ = p2.fetch_max(mem, Ordering::Relaxed);
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(
+                        f,
+                        "{},{}",
+                        t0.elapsed().as_millis(),
+                        mem as f64 / (1024.0 * 1024.0)
+                    );
+                    let _ = f.flush();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+    peak
 }

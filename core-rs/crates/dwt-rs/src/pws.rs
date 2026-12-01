@@ -643,7 +643,15 @@ pub fn psfmatch_extra_sigma(fwhms: &[f32], s: f32, psf_target: f32) -> Option<Ve
     if fin.len() < 4 {
         return None;
     }
-    let tgt = percentile_linear(&mut fin, psf_target.clamp(1.0, 99.0));
+    // 目标百分位先净化：NaN/∞ 一律按默认 50 处理（否则 `clamp` 会把 NaN 原样
+    // 传下去，`percentile_linear` 拿到 NaN 排序得到无意义的值，最后算出一个
+    // 看似正常的核 —— 这是最难查的一类错误，宁可在这里定死）。
+    let pct = if psf_target.is_finite() { psf_target.clamp(1.0, 99.0) } else { 50.0 };
+    let tgt = percentile_linear(&mut fin, pct);
+    if !tgt.is_finite() || tgt <= 0.0 {
+        // 全 NaN / 目标退化：不启用 psfmatch（调用方退回 box 核并记日志）。
+        return None;
+    }
     let inv_s = if s.abs() > 1e-9 { 1.0 / s } else { 1.0 };
     Some(
         sg.iter()
@@ -660,8 +668,21 @@ pub fn psfmatch_extra_sigma(fwhms: &[f32], s: f32, psf_target: f32) -> Option<Ve
 
 /// 可分离高斯模糊，`mode='nearest'` 边界（对应 scipy `gaussian_filter1d`）。
 pub fn gaussian_blur_xy(img: &Img, sigma: f32) -> Img {
-    if !(sigma > 0.05) || img.w == 0 || img.h == 0 {
-        return img.clone();
+    let mut out = Img::new(img.w, img.h);
+    gaussian_blur_xy_into(img, sigma, &mut out);
+    out
+}
+
+/// 同上，但写进调用方给的缓冲 —— psfmatch 逐帧即用即弃时不重新分配。
+///
+/// `sigma` 非有限或 ≤0.05 时退化为纯拷贝（不产生 NaN、不建空核）。
+pub fn gaussian_blur_xy_into(img: &Img, sigma: f32, out: &mut Img) {
+    if !(sigma > 0.05) || img.w == 0 || img.h == 0 || !sigma.is_finite() {
+        if out.w != img.w || out.h != img.h {
+            *out = Img::new(img.w, img.h);
+        }
+        out.d.copy_from_slice(&img.d);
+        return;
     }
     let radius = (4.0 * sigma).ceil() as isize;
     let mut k: Vec<f32> = (-radius..=radius)
@@ -681,7 +702,9 @@ pub fn gaussian_blur_xy(img: &Img, sigma: f32) -> Img {
             mid.d[y * img.w + x] = acc;
         }
     }
-    let mut out = Img::new(img.w, img.h);
+    if out.w != img.w || out.h != img.h {
+        *out = Img::new(img.w, img.h);
+    }
     for y in 0..img.h {
         for x in 0..img.w {
             let mut acc = 0.0f32;
@@ -692,7 +715,6 @@ pub fn gaussian_blur_xy(img: &Img, sigma: f32) -> Img {
             out.d[y * img.w + x] = acc;
         }
     }
-    out
 }
 
 /// 逐帧 psfmatch 模糊；不做 psfmatch（帧数不足/额外 σ 全为 0）时返回 `None`。
@@ -939,5 +961,84 @@ mod throughput_tests {
         let plan = Plan { s: 1.0, ox: 0.0, oy: 0.0, w: 120, h: 60 };
         let t = throughput(&frames, &stars, &sims, &plan, 0, 16, 7.0);
         assert_eq!(t, vec![1.0, 1.0], "帧数不足时按 Python 回落到 1.0");
+    }
+
+    /// 回归：`kernel=psfmatch` 的**流式**路径（逐帧模糊进同一块缓冲，
+    /// `gaussian_blur_xy_into`）必须与旧的整栈物化实现（`psfmatch_frames`）
+    /// 逐元素相同。2.7.140-D 的闪退正是整栈物化两份 9.5 GB 帧栈导致的，
+    /// 换成流式之后数值结果不许有漂移。
+    #[test]
+    fn streaming_psfmatch_matches_materialized() {
+        let (w, h, n) = (40usize, 32usize, 8usize);
+        let frames: Vec<Img> = (0..n)
+            .map(|i| {
+                let mut im = Img::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        // 每个通道都要有结构和一点噪声，模糊才看得出差别
+                        let base = ((x as f32 * 0.31).sin() + (y as f32 * 0.17).cos()) * 100.0;
+                        im.set(y, x, base + i as f32 * 3.0 + ((x * y + i) % 7) as f32);
+                    }
+                }
+                im
+            })
+            .collect();
+        let fwhms: Vec<f32> = (0..n).map(|i| 2.0 + 0.37 * i as f32).collect();
+        let (s, tgt) = (2.0f32, 50.0f32);
+        let extra = psfmatch_extra_sigma(&fwhms, s, tgt).expect("有效 FWHM 应启用 psfmatch");
+        let materialized = psfmatch_frames(&frames, &fwhms, s, tgt).expect("同参数应启用");
+        assert_eq!(materialized.len(), n);
+        // 流式：只有一块缓冲，逐帧进、逐帧出（与 job.rs 批循环同语义）
+        let mut buf = Img::new(w, h);
+        for i in 0..n {
+            gaussian_blur_xy_into(&frames[i], extra[i], &mut buf);
+            assert_eq!(buf.w, w);
+            assert_eq!(buf.d, materialized[i].d, "第 {i} 帧流式结果与整栈物化不一致");
+        }
+    }
+
+    /// 退化输入一律返回 `None`（调用方退回 box 核并记日志），不许 panic。
+    #[test]
+    fn psfmatch_degenerate_inputs_return_none() {
+        assert!(psfmatch_extra_sigma(&[], 2.0, 50.0).is_none(), "空栈");
+        assert!(psfmatch_extra_sigma(&[1.0, 2.0, 3.0], 2.0, 50.0).is_none(), "<4 帧");
+        let nan = [f32::NAN; 6];
+        assert!(psfmatch_extra_sigma(&nan, 2.0, 50.0).is_none(), "全 NaN FWHM");
+        let zeros = [0.0f32; 6];
+        assert!(psfmatch_extra_sigma(&zeros, 2.0, 50.0).is_none(), "全 0 FWHM");
+        let good = [3.0f32; 6];
+        // 目标百分位非有限时按默认 50 处理（净化而不是崩，也不静默变成 0 核）
+        let def = psfmatch_extra_sigma(&good, 2.0, 50.0).expect("50 应启用");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let v = psfmatch_extra_sigma(&good, 2.0, bad).expect("非有限目标应回落 50");
+            assert_eq!(v, def, "目标 {bad} 应等同 50 百分位");
+        }
+        // 越界的目标仍要夹到 [1, 99]，不许把百分位算成空集合
+        for clamp in [-100.0f32, 0.0, 1000.0] {
+            let v = psfmatch_extra_sigma(&good, 2.0, clamp).expect("越界目标应夹取");
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+        // s=0（未 drizzle）时目标 σ 退化为 0，没有可匹配的核 → None，不是除零
+        assert!(
+            psfmatch_extra_sigma(&good, 0.0, 50.0).is_none(),
+            "s=0 时应退回 box 核"
+        );
+    }
+
+    /// 「R 场平滑」=0 与 NaN/负值都必须退化成不平滑（拷贝），不能求出空核。
+    #[test]
+    fn rfield_blur_zero_and_nan_are_noops() {
+        let mut im = Img::new(16, 16);
+        for i in 0..im.d.len() {
+            im.d[i] = (i as f32).sin() * 10.0;
+        }
+        for sigma in [0.0f32, -1.0, f32::NAN] {
+            let out = crate::image::gaussian_filter(&im, sigma);
+            assert_eq!(out.d, im.d, "σ={sigma} 应原样返回");
+        }
+        // σ=1 必须真的改变数据（否则「平滑」等于没实现）
+        let out = crate::image::gaussian_filter(&im, 1.0);
+        assert_ne!(out.d, im.d);
+        assert!(out.d.iter().all(|v| v.is_finite()));
     }
 }

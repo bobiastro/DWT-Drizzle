@@ -5,6 +5,33 @@
 
 ---
 
+## 2.7.141-D（2026-12-01）　psfmatch 不再物化整栈
+- **修闪退：`--kernel psfmatch` + `R 场平滑>0` 连续三次崩溃。**用户日志停在 `[排异] 画布锚 …` 之后、
+  `[核] psfmatch …` 之前，无 panic、无退出码。用 `47d126e` 纯净二进制复现：RSS 爬到 16.6 GB 后
+  `memory allocation of 24314528 bytes failed`（分配器 abort = `0xC0000409`，不是 panic 101，也不是裸 AV）。
+- **根因**：`crates/dwt-backend/src/job.rs` 里 `psfmatch_frames(whole_stack(&mut whole, &frames), …)`——
+  `whole_stack()` 先把整帧栈 clone 一份（393 × 24 MB ≈ 9.5 GB），`psfmatch_frames()` 再产出**又一整份**模糊帧
+  （9.5 GB），叠加驻留帧栈 9.5 GB ⇒ 峰值 ≈29 GB ≫ 可用 18~19 GB。该段在 drizzle 批循环之前同步执行，
+  所以崩点必然卡在 `[排异]` 与 `[核]` 之间。
+  **与「排异整幅」无关**：帧逐帧流式读，`整幅` 只决定带高，代价是满幅平面（4 × 97 MB）；
+  `memplan` 原 `need=11.0 GB` 对该配置是准的。
+- **改法**：psfmatch 只预计算每帧标量 σ（`pm_extra: Vec<f32>`），模糊改为批循环内**逐帧现算**写进
+  跨批复用的 `pm_buf`（BATCH=12 帧 ≈ 278 MB），**峰值与帧数无关**；数值与整栈版逐位相同
+  （同 `gaussian_blur_xy`、同边界、同「帧→模糊→drizzle」顺序）。新增 `pws::gaussian_blur_xy_into` 复用缓冲。
+- **`memplan` 新增 `extra` 计入**：`MemPlan::decide_extra` / `decide_with_avail_extra` / `peak_estimate`，
+  psfmatch 批缓冲显式进 `need`（日志「（含 psfmatch 批缓冲 0.32 GB）」+ `[内存] 预计峰值 X GB / 可用 Y GB`）；
+  预算不足时走既有降级（帧落盘、逐帧流式），不会跑到一半被杀。`box` 路径 extra=0，决策与日志逐字不变。
+- **`validate` 新增域校验**：`r_blur` 非有限或 <0 → 报错「R 场平滑必须 ≥0（0=不平滑，单位 px）」；
+  `kernel` 白名单 box/psfmatch，未知核报错（以前负数/NaN/拼错的核会被静默当 0 或 box）。
+  `psfmatch_extra_sigma` 同时净化目标百分位（NaN/±∞ → 50，clamp 1..99）。
+- 验收（O 通道 392 帧、5516×4408、A=10、pixfrac 0.8）：psfmatch+平滑1 20 帧 **2.03 GB / 30.5 s / 6.97%**、
+  392 帧 **10.56 GB / 361.8 s / 5.04% / FWHM_out 7.688 px**；psfmatch+平滑0 10.56 GB / 394.9 s / 5.04%；
+  box+平滑1 10.55 GB / 453.0 s / 9.62%；box+平滑0 10.54 GB / 341.7 s / 9.62%，成品 sha256 与 2.7.140-D
+  **逐字节相同**（`ccb76e1a…5678e79f2`）。`cargo test --release --workspace` 163 passed / 0 failed，
+  新增 6 条回归（流式==整栈、退化输入、r_blur 0/NaN 空操作、validate 两条、memplan extra）。
+- **已知限制**：`median_k` 的 `khist` 仍两簇（≈0.9998 / ≈1.019），但帧 FWHM 连续单峰 ⇒ 来自配准尺度估计；
+  psfmatch 用源 px 的逐帧 FWHM，残差 ≈0.07 px（产品网格 ≈0.14 px），对核估计无实质影响，后续单独处理。
+
 ## 2.7.140-D（2026-12-01）　参考域对齐
 - **行为变更：画布倍率只由参考尺寸比决定。**`--frame` 的 `宽×高` 与 `.xisf` 路径两条都不再除 `median_k`——
   那次除法在语义上就是错的（`sims` 是帧→探针，倍率为 1 时不该影响画布），只为迁就 `.xdrz` 被污染过的 k

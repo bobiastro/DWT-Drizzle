@@ -84,6 +84,9 @@ pub struct MemPlan {
     pub band_rows: usize,
     /// 排异统计是否分带（`band_rows < 输出高度`）。
     pub rej_banded: bool,
+    /// 本任务额外的**瞬时**预留（字节），目前只有 `kernel=psfmatch` 的批缓冲。
+    /// 不计入 `resident` 判定之外还要单独算进 `need`，否则预算会低估峰值。
+    pub extra: u64,
     pub source: BudgetSource,
 }
 
@@ -99,6 +102,7 @@ impl Default for MemPlan {
             groups: MIN_GROUPS,
             band_rows: MIN_BAND_ROWS,
             rej_banded: true,
+            extra: 0,
             source: BudgetSource::Auto,
         }
     }
@@ -136,9 +140,17 @@ impl MemPlan {
 
     /// 需求估算：帧栈驻留 + 一份权重平面（`WeightCtx.mean`）+ 画布 + 余量。
     fn need_bytes(n: usize, frame_bytes: u64, canvas: u64) -> u64 {
+        Self::need_bytes_extra(n, frame_bytes, canvas, 0)
+    }
+
+    /// 同上，外加任务自带的瞬时预留（psfmatch 的批缓冲等）。
+    fn need_bytes_extra(n: usize, frame_bytes: u64, canvas: u64, extra: u64) -> u64 {
         let stack = (n as u64).saturating_mul(frame_bytes);
         let wplane = frame_bytes; // WeightCtx 的 mean 平面，与一帧同尺寸
-        let net = stack.saturating_add(wplane).saturating_add(canvas);
+        let net = stack
+            .saturating_add(wplane)
+            .saturating_add(canvas)
+            .saturating_add(extra);
         let margin = (net / MARGIN_DIV).clamp(MARGIN_MIN, MARGIN_MAX);
         net.saturating_add(margin)
     }
@@ -153,12 +165,24 @@ impl MemPlan {
         frame_px: usize,
         n: usize,
     ) -> Self {
+        Self::decide_extra(override_mb, source, out_px, frame_px, n, 0)
+    }
+
+    /// 带任务额外预留（`extra` 字节，例如 `kernel=psfmatch` 的批缓冲）的自动预算。
+    pub fn decide_extra(
+        override_mb: u64,
+        source: BudgetSource,
+        out_px: usize,
+        frame_px: usize,
+        n: usize,
+        extra: u64,
+    ) -> Self {
         let avail = if override_mb > 0 {
             override_mb.saturating_mul(1024 * 1024)
         } else {
             Self::probe_available()
         };
-        Self::decide_with_avail(avail, override_mb > 0, source, out_px, frame_px, n)
+        Self::decide_with_avail_extra(avail, override_mb > 0, source, out_px, frame_px, n, extra)
     }
 
     /// `decide` 的纯函数版本：可用内存由调用方给出（测试与 `--mem-budget` 共用）。
@@ -170,9 +194,22 @@ impl MemPlan {
         frame_px: usize,
         n: usize,
     ) -> Self {
+        Self::decide_with_avail_extra(avail, explicit, source, out_px, frame_px, n, 0)
+    }
+
+    /// `decide_with_avail` 加任务额外预留。
+    pub fn decide_with_avail_extra(
+        avail: u64,
+        explicit: bool,
+        source: BudgetSource,
+        out_px: usize,
+        frame_px: usize,
+        n: usize,
+        extra: u64,
+    ) -> Self {
         let canvas = Self::canvas_bytes(out_px);
         let frame_bytes = (frame_px as u64).saturating_mul(4);
-        let need = Self::need_bytes(n, frame_bytes, canvas);
+        let need = Self::need_bytes_extra(n, frame_bytes, canvas, extra);
         // 自动：够用就用够 —— 取「可用内存的 75%」与「需求 ×1.25」里小的那个。
         // 显式指定：按用户给的上限，不再打折也不放大（这是「压到 1.5 GB」的入口）。
         let budget = if explicit {
@@ -199,6 +236,7 @@ impl MemPlan {
             groups,
             band_rows: MIN_BAND_ROWS,
             rej_banded: false,
+            extra,
             source,
         }
     }
@@ -216,10 +254,30 @@ impl MemPlan {
 
     /// `[内存] 可用 20.0 GB → 需要 10.5 GB → 预算 13.2 GB（可用 75% 与需求 125% 取小）
     /// → 分带 4408 行 / 排异 整幅 / 并发 48 / 帧驻留`
+    /// 预计峰值（字节）：驻留时就是 `need`；落盘时只有画布 + 在飞组 + 权重平面。
+    /// 用来给日志和「预算是否够」一个可核对的数，避免再出现「报 11 GB、实际 29 GB」。
+    pub fn peak_estimate(&self, frame_px: usize) -> u64 {
+        let frame_bytes = (frame_px as u64).saturating_mul(4);
+        if self.resident {
+            self.need
+        } else {
+            let inflight = (self.groups as u64).saturating_mul(2).saturating_mul(frame_bytes);
+            self.canvas
+                .saturating_add(inflight)
+                .saturating_add(frame_bytes)
+                .saturating_add(self.extra)
+        }
+    }
+
     pub fn log_line(&self) -> String {
         let gb = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+        let extra = if self.extra > 0 {
+            format!("（含 psfmatch 批缓冲 {:.2} GB）", gb(self.extra))
+        } else {
+            String::new()
+        };
         format!(
-            "[内存] 可用 {:.1} GB → 需要 {:.1} GB → 预算 {:.1} GB（{}）→ 分带 {} 行 / 排异 {} / 并发 {}{}",
+            "[内存] 可用 {:.1} GB → 需要 {:.1} GB{extra} → 预算 {:.1} GB（{}）→ 分带 {} 行 / 排异 {} / 并发 {}{}",
             gb(self.avail),
             gb(self.need),
             gb(self.budget),
