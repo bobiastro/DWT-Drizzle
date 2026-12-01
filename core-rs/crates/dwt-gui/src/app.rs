@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dwt_backend::{self, EvalReport, JobProgress, JobResult, NpyMap, StatBlock};
+use dwt_backend::{self, EvalReport, JobProgress, JobResult, JobSetReport, NpyMap, StatBlock};
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, FontFamily, FontId, Label, Layout, Margin,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
@@ -73,7 +73,7 @@ impl LogLine {
 enum JobEvent {
     Log(String),
     Progress(JobProgress),
-    Done(Result<JobResult, String>),
+    Done(JobSetReport),
 }
 
 // ───────────────────────── 自证模式（--dump-pages） ─────────────────────────
@@ -259,6 +259,8 @@ pub struct DrizzleApp {
     selected: BTreeSet<String>,
     last_out: String,
     last_stem: String,
+    /// 上一次运行实际使用的 halo（px）；0 = 未启用/非 drizzle。
+    last_halo: usize,
     eval_path: String,
     eval_report: Option<EvalReport>,
     eval_msg: String,
@@ -342,6 +344,7 @@ impl DrizzleApp {
             selected: BTreeSet::new(),
             last_out,
             last_stem,
+            last_halo: 0,
             eval_path: initial_product.clone(),
             eval_report: None,
             eval_msg: String::new(),
@@ -540,20 +543,35 @@ impl DrizzleApp {
                 return;
             }
         };
-        // A run targets one filter group.  The GUI checklist's first selected
-        // channel wins; this is also what the Python --pick argument does.
-        if let Some(first) = self.selected.iter().next() {
+        // 多选 = 顺序跑完所有选中通道（每通道一套 PWS_<tag>_<通道>.xisf 产物）。
+        // 「全不选」= 全部通道，与旧语义一致；顺序取通道列表顺序（扫描时按名字排序），
+        // 这样日志分段、产物命名都可预期。
+        let picks: Vec<String> = if self.selected.is_empty() {
+            self.channels.iter().map(|(n, _)| n.clone()).collect()
+        } else {
+            self.channels
+                .iter()
+                .filter(|(n, _)| self.selected.contains(n))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        let picks: Vec<String> = if picks.is_empty() {
+            self.selected.iter().cloned().collect()
+        } else {
+            picks
+        };
+        if let Some(first) = picks.first() {
             cfg.pick = first.clone();
             self.params.pick = first.clone();
         }
-        if self.selected.len() > 1 {
+        if picks.len() > 1 {
             self.push(
                 format!(
-                    "[警告] 已勾选 {} 个通道，本次先叠 {}；其余通道可分别运行。",
-                    self.selected.len(),
-                    cfg.pick
+                    "[批次] 已勾选 {} 个通道，按顺序逐个叠加：{}（单个失败不中断后续）",
+                    picks.len(),
+                    picks.join(" → ")
                 ),
-                LogKind::Warn,
+                LogKind::Ok,
             );
         }
         // 输出网格拿的是另一个通道的 master：几何一致（同一栅格），但基准记错了通道。
@@ -578,7 +596,7 @@ impl DrizzleApp {
         self.push(
             format!(
                 "命令：dwt-drizzle --photos \"{}\" --out \"{}\" --tag \"{}\" --A {} --rej-k {} --pick {}",
-                cfg.photos, cfg.out, cfg.tag, cfg.a, cfg.rej_k, cfg.pick
+                cfg.photos, cfg.out, cfg.tag, cfg.a, cfg.rej_k, picks.join(",")
             ),
             LogKind::Dim,
         );
@@ -613,7 +631,7 @@ impl DrizzleApp {
             let progress = move |p: JobProgress| {
                 let _ = tx_prog.send(JobEvent::Progress(p));
             };
-            let res = dwt_backend::run_job_with_progress(&cfg2, log, progress, &cancel);
+            let res = dwt_backend::run_job_set(&cfg2, &picks, log, progress, &cancel);
             let _ = tx.send(JobEvent::Done(res));
         });
         self.rx = Some(rx);
@@ -657,11 +675,20 @@ impl DrizzleApp {
         let _ = p;
     }
 
-    fn finish_run(&mut self, res: Result<JobResult, String>) {
+    fn finish_run(&mut self, report: JobSetReport) {
         let elapsed = self.run_started.map(|t| t.elapsed()).unwrap_or(self.elapsed);
         self.elapsed = elapsed;
-        match res {
-            Ok(job) => {
+        let ok_n = report.succeeded();
+        let bad_n = report.failed();
+        if report.entries.is_empty() {
+            if self.stop_requested {
+                self.state = "已停止".into();
+                self.push("[界面] 已停止（没有通道启动）。", LogKind::Warn);
+            } else {
+                self.state = "失败".into();
+                self.push("[err] 没有任何通道启动。", LogKind::Err);
+            }
+        } else if let Some(job) = report.last_ok() {
                 self.state = "完成".into();
                 self.progress = Some(JobProgress { stage: "完成".into(), current: 1, total: 1 });
                 self.last_out = self.params.out.clone();
@@ -672,6 +699,7 @@ impl DrizzleApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("PWS")
                     .to_string();
+                self.last_halo = job.halo;
                 let out_msg = format!("[界面] 完成。产物在：{}", self.last_out);
                 self.push(out_msg, LogKind::Ok);
                 let out_line = format!(
@@ -711,16 +739,26 @@ impl DrizzleApp {
                         self.params.frame = actual;
                     }
                 }
-            }
-            Err(e) => {
-                if e.contains("取消") {
-                    self.state = "已停止".into();
-                    self.push("[界面] 已停止。", LogKind::Warn);
-                } else {
-                    self.state = "失败".into();
-                    self.push(format!("[err] {e}"), LogKind::Err);
+                if bad_n > 0 {
+                    self.push(
+                        format!("[界面] 完成，但有 {bad_n} 个通道失败（原因见上方 [批次] 汇总）。"),
+                        LogKind::Warn,
+                    );
                 }
+            } else {
+                self.state = "失败".into();
+                for e in &report.entries {
+                    if let Err(err) = &e.result {
+                        self.push(format!("[err] 通道 {}：{}", e.pick, err), LogKind::Err);
+                    }
+                }
+                self.push("[err] 全部通道失败，未产出成品。", LogKind::Err);
             }
+        if ok_n + bad_n > 0 {
+            self.push(
+                format!("[界面] 本次通道汇总：成功 {ok_n} / 失败 {bad_n}"),
+                if bad_n == 0 { LogKind::Ok } else { LogKind::Warn },
+            );
         }
         self.push(
             format!(
@@ -1692,8 +1730,25 @@ impl DrizzleApp {
                         ui,
                         "边缘修复 halo",
                         &mut self.params.edge_halo,
-                        "累加画布向外扩 N 像素（默认 32，0=关）：终校重采样吃 halo 里的真数据，不再把越界样本 clamp 成复制行/列",
+                        "0/空 = 自动按终校位移推算；手填值不足会被自动抬高（上限 512，超了直接报错让你换参考）",
                     );
+                    // 只读：上一次运行实际用了多少 halo（自动抬升后的真值）。
+                    ui.horizontal(|ui| {
+                        ui.add_sized([76.0, 24.0], Label::new("本次实际 halo"));
+                        let txt = if self.last_halo == 0 {
+                            "—（未跑 drizzle，或 halo=0 关闭）".to_string()
+                        } else {
+                            format!("{} px（自动抬升后的实际值）", self.last_halo)
+                        };
+                        ui.add_sized(
+                            [(ui.available_width() - 8.0).max(120.0), 24.0],
+                            Label::new(RichText::new(txt).color(if self.last_halo == 0 {
+                                Color32::from_gray(140)
+                            } else {
+                                Color32::from_rgb(120, 200, 120)
+                            })),
+                        );
+                    });
                     theme::text_row(
                         ui,
                         "覆盖率阈值",

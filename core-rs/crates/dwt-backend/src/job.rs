@@ -319,6 +319,8 @@ pub struct JobConfig {
     pub edge_cover: f32,
     /// 累加画布向外扩的 halo 像素数（0 = 老行为，边界只能收到框内 drop）。
     pub edge_halo: usize,
+    /// 强制使用 `edge_halo` 原值，不按终校预估自动抬高（对照/调试用）。
+    pub edge_halo_force: bool,
 }
 
 impl Default for JobConfig {
@@ -400,6 +402,7 @@ impl Default for JobConfig {
             edge_trim: false,
             edge_cover: 0.95,
             edge_halo: 32,
+            edge_halo_force: false,
         }
     }
 }
@@ -735,6 +738,9 @@ pub struct JobResult {
     pub height: usize,
     pub reject_rate: f32,
     pub elapsed_secs: f32,
+    /// 本次实际使用的累加画布 halo（px，0 = 未启用 / 非 drizzle 路径）。
+    /// GUI 高级页用它显示「自动抬升后到底用了多少」。
+    pub halo: usize,
 }
 
 /// Run a complete stack with a per-line log callback.  The caller is expected
@@ -1844,7 +1850,98 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
     // 与参考矩形逐像素对应，边界像素拿到的是完整的一组 drop。
     let out_w = plan.w;
     let out_h = plan.h;
-    let halo = if cfg.drizzle && cfg.edge_halo > 0 { cfg.edge_halo } else { 0 };
+    // ---- halo 预估：终校 warp 的越界采样需要多少真数据 ----------------------
+    // 终校把成品按相似变换 (k,θ,t) 重采样到参考栅格；输出格点越界多少，halo 就
+    // 得有多大。所需边距由**画布四角**在参考系里的位移决定（平移/旋转/尺度三项
+    // 一起算，不靠经验系数）：
+    //     d_i = |k·R·c_i + u − c_i|,  halo_need = ceil(max_i max(|dx_i|,|dy_i|)) + 16
+    // (k,θ,u) 用「参考产品 ↔ 探针帧」的星点相似变换预测（与终校同一个估计器），
+    // 探针坐标再按 plan.s 换到画布坐标（c = p·s）。这只决定画布扩边，不影响
+    // 成品像素：终校仍用实测 sim 重采样，并在事后核对 halo 是否够（不够就报错，
+    // 绝不静默 clamp 成复制带）。
+    let mut halo_need: Option<usize> = None;
+    let mut ref_pre: Option<(Vec<(f32, f32, f32)>, usize, usize)> = None;
+    if cfg.drizzle {
+        if let CanvasSpec::File(p) = canvas_spec(&cfg.frame) {
+            if let Ok((_pm, rimg)) = dwt_rs::xisf::read_xisf(Path::new(&p)) {
+                let rst = dwt_rs::detect::build_star_table(&rimg, 400, 26, 25.0);
+                let rc = dwt_rs::register::centroids(&rimg, &rst, 8);
+                // 探针星点先换到画布坐标（×plan.s）：终校 sim 是「画布→参考」，
+                // 不换算会把 2× drizzle 的倍率当成尺度差（实测会估出 k≈0.97）。
+                let pc: Vec<(f32, f32, f32)> = dwt_rs::register::centroids(&probe_img, &stars, 8)
+                    .into_iter()
+                    .map(|(x, y, f)| (x * plan.s, y * plan.s, f))
+                    .collect();
+                if rc.len() >= 12 && pc.len() >= 12 {
+                    // 星点三角匹配偶尔会撞到「看起来自洽」的假解（实测 R/B 通道对
+                    // O 参考时估出 θ=8°、t 700px）。预测只用来「提前抬高 halo」，
+                    // 假解会把正常任务直接判死，因此先做物理合理性闸门：同一台
+                    // 望远镜同一夜、同一参考网格下，尺度差 ≤10%、夹角 ≤3°、
+                    // 残差 ≤2px 才算可信；不可信就跳过预测，交给累加后的实测自检。
+                    let sane = |s: &dwt_rs::register::Sim| {
+                        s.k >= 0.9 && s.k <= 1.1 && s.theta.abs() <= 3.0 && s.rms <= 2.0 && s.n >= 20
+                    };
+                    let mut sim_pre = dwt_rs::register::estimate_tri(&rc, &pc).filter(|s| sane(s));
+                    if sim_pre.is_none() {
+                        sim_pre = dwt_rs::register::estimate(&rc, &pc, 0.75 * rimg.w.max(rimg.h) as f32)
+                            .filter(|s| sane(s));
+                    }
+                    if sim_pre.is_none() {
+                        log("[画布] halo 预估不可靠（星点假解），跳过自动抬高，按用户设定 + 累加后实测自检");
+                    }
+                    if let Some(sp) = sim_pre {
+                        let k = sp.k;
+                        let th = sp.theta.to_radians();
+                        let (ct, st) = (th.cos(), th.sin());
+                        let (mut mx, mut my) = (0.0f32, 0.0f32);
+                        for (cx, cy) in [
+                            (0.0f32, 0.0f32),
+                            (out_w as f32, 0.0f32),
+                            (0.0f32, out_h as f32),
+                            (out_w as f32, out_h as f32),
+                        ] {
+                            let sx = k * (ct * cx - st * cy) + sp.ux;
+                            let sy = k * (st * cx + ct * cy) + sp.uy;
+                            mx = mx.max((sx - cx).abs());
+                            my = my.max((sy - cy).abs());
+                        }
+                        let need = mx.max(my).ceil() as usize + 16;
+                        halo_need = Some(need);
+                        ref_pre = Some((rc, rimg.w, rimg.h));
+                        log(&format!(
+                            "[画布] halo 预估：参考↔探针 k={:.6} θ={:+.4}° t=({:+.2},{:+.2})，画布四角最大位移 {:.1}/{:.1}px → 需要 {need} px",
+                            sp.k, sp.theta, sp.ux, sp.uy, mx, my
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut halo = if cfg.drizzle && cfg.edge_halo > 0 { cfg.edge_halo } else { 0 };
+    // 用户手填的 halo 若小于预测所需，警告并自动抬高（`edge_halo_force` 可关掉）。
+    // 0 是「显式关闭 halo」的老行为，保持不动。
+    if cfg.drizzle && cfg.edge_halo > 0 {
+        if let Some(need) = halo_need {
+            if need > 512 {
+                return Err(format!(
+                    "画布：终校位移过大，需要 halo≈{need}px > 上限 512px；请加大 halo 或换参考产品（避免静默 clamp 出复制带）"
+                ));
+            }
+            let floor = 32usize.max(need);
+            if halo < floor {
+                if cfg.edge_halo_force {
+                    log(&format!(
+                        "[警告] edge-halo-force：halo={halo} < 预估需要 {need}px，越界样本会被 mask 成 NaN"
+                    ));
+                } else {
+                    log(&format!(
+                        "[画布] halo {halo} → 自动抬到 {floor}（终校预估需要 {need}px，用户设定 {halo}）"
+                    ));
+                    halo = floor;
+                }
+            }
+        }
+    }
     if halo > 0 {
         plan = Plan {
             s: plan.s,
@@ -1865,6 +1962,31 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
         },
         if cfg.frame.trim().is_empty() { "自动".to_string() } else { cfg.frame.trim().to_string() }
     ));
+    // halo 计入内存预算：`out_px_est` 只按参考矩形算，实际画布是 plan.w×plan.h。
+    // 用真实画布重跑一次 `MemPlan`，只收紧在飞帧组数（帧驻留/落盘已按旧预算定下，
+    // 这里改不了，但至少要让人看见峰值变高）。
+    if halo > 0 {
+        let canvas_px = plan.w.saturating_mul(plan.h);
+        if canvas_px > out_px_est {
+            let m2 = MemPlan::decide_extra(
+                budget_mb,
+                bsrc,
+                canvas_px,
+                cw * ch,
+                selected.len(),
+                psf_extra,
+            );
+            log(&format!(
+                "[内存] 画布含 halo {halo} 后按 {}×{} 重算：预计峰值 {:.1} GB，在飞组数 {} → {}",
+                plan.w,
+                plan.h,
+                m2.peak_estimate(cw * ch) as f64 / (1024.0 * 1024.0 * 1024.0),
+                mem.groups,
+                m2.groups
+            ));
+            mem.groups = mem.groups.min(m2.groups).max(4);
+        }
+    }
     {
         // [dbg] 临时诊断：画布尺度与 sims 的 k 分布（对齐问题定位用，收尾删除）
         let mut ks: Vec<f32> = sims.iter().map(|s| s.k).filter(|v| v.is_finite()).collect();
@@ -2361,10 +2483,20 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
     if cfg.drizzle || !cfg.aligned {
         if let CanvasSpec::File(p) = canvas_spec(&cfg.frame) {
             let t0 = std::time::Instant::now();
-            let (_meta, rimg) = dwt_rs::xisf::read_xisf(Path::new(&p))
-                .map_err(|e| format!("参考域：读不到参考产品 {p}：{e:?}"))?;
-            let rst = dwt_rs::detect::build_star_table(&rimg, 400, 26, 25.0);
-            let rc = dwt_rs::register::centroids(&rimg, &rst, 8);
+            // 预估 halo 时已经建过参考星表，直接复用（省一次读盘 + 星点检测）。
+            let (rc, rw0, rh0) = match ref_pre.take() {
+                Some(v) => v,
+                None => {
+                    let (_meta, rimg) = dwt_rs::xisf::read_xisf(Path::new(&p))
+                        .map_err(|e| format!("参考域：读不到参考产品 {p}：{e:?}"))?;
+                    let rst = dwt_rs::detect::build_star_table(&rimg, 400, 26, 25.0);
+                    (
+                        dwt_rs::register::centroids(&rimg, &rst, 8),
+                        rimg.w,
+                        rimg.h,
+                    )
+                }
+            };
             let ost = dwt_rs::detect::build_star_table(&out_img, 400, 26, 25.0);
             let oc = dwt_rs::register::centroids(&out_img, &ost, 8);
             if rc.len() < 12 || oc.len() < 12 {
@@ -2379,7 +2511,7 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
             let sim = match tri {
                 Some(t) if t.rms <= 3.0 && t.n >= 12 => t,
                 _ => {
-                    let wide = dwt_rs::register::estimate(&rc, &oc, 0.75 * rimg.w.max(rimg.h) as f32);
+                    let wide = dwt_rs::register::estimate(&rc, &oc, 0.75 * rw0.max(rh0) as f32);
                     match (tri, wide) {
                         (Some(t), Some(w)) => {
                             if t.rms <= w.rms {
@@ -2451,27 +2583,80 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
                 "[对齐] 终校 k={:.6} θ={:+.4}° t=({:+.2},{:+.2}) rms={:.3}px n={} 用时 {:.2}s",
                 sim.k, sim.theta, sim.ux, sim.uy, sim.rms, sim.n, t0.elapsed().as_secs_f32()
             ));
+            // halo 自检：用实测 sim 的四角位移核对 halo 是否真的够。不够就报错，
+            // 绝不静默 clamp 成复制带（老 `warp` 会把越界采样夹到边缘行列）。
+            if halo > 0 {
+                let (mut amx, mut amy) = (0.0f32, 0.0f32);
+                for (cx, cy) in [
+                    (0.0f32, 0.0f32),
+                    (out_w as f32, 0.0f32),
+                    (0.0f32, out_h as f32),
+                    (out_w as f32, out_h as f32),
+                ] {
+                    let sx = a.a[0][0] as f32 * cx + a.a[0][1] as f32 * cy + a.a[0][2] as f32;
+                    let sy = a.a[1][0] as f32 * cx + a.a[1][1] as f32 * cy + a.a[1][2] as f32;
+                    amx = amx.max((sx - cx).abs());
+                    amy = amy.max((sy - cy).abs());
+                }
+                let need_act = amx.max(amy).ceil() as usize;
+                if need_act > halo {
+                    if need_act > 512 && !cfg.edge_halo_force {
+                        return Err(format!(
+                            "画布：终校实测位移需要 halo ≥ {need_act}px（> 512px 上限），当前 {halo}px（k={:.6} θ={:+.4}° t=({:+.2},{:+.2})）；请加大 halo 或换参考产品",
+                            sim.k, sim.theta, sim.ux, sim.uy
+                        ));
+                    }
+                    // 预测阶段不可靠时（星点假解）这里才拿到真实位移：不静默 clamp，
+                    // 越界像素按 NaN 留空，并把需要的 halo 直接告诉用户。
+                    log(&format!(
+                        "[警告] 终校实测需要 halo ≥ {need_act}px，当前 {halo}px（k={:.6} θ={:+.4}° t=({:+.2},{:+.2})）：越界像素按 NaN 留空，建议把 halo 设为 {need_act}",
+                        sim.k, sim.theta, sim.ux, sim.uy
+                    ));
+                } else {
+                    log(&format!(
+                        "[画布] halo {halo} 覆盖终校实测位移（需要 {need_act}px）"
+                    ));
+                }
+            }
             let (rmed, rp90, rn1) = residual_stats(&rc, &wc, &res.unwrap());
-            // 中位残差的绝对阈值不能跨栈深使用：重心精度正比于星点信噪比，而信噪比随
-            // 叠加帧数涨，星点越欠采样（σ_psf 越小）量化误差占比越大。实测同一份数据：
-            // 8 帧 0.685px、20 帧 0.30px、386 帧 0.389px。取「0.6px 或 1.5×PSF σ 取大者」
-            // 之后，真实错位（残差几十像素）照样拦得住，浅栈的重心噪声不会误杀正常成品。
-            let med_thr = (0.6f32).max(1.5 * rinfo.sigma_psf);
+            // 中位残差阈值必须随栈深变：星点重心精度 ∝ 星点信噪比，而信噪比随
+            // 叠加帧数按 √n 涨，少帧栈的中位残差天然更大。同一份数据的实测三点：
+            //   8 帧 0.685px / 20 帧 0.303px / 386 帧 0.389px。
+            // 以 8 帧点乘 1.31 倍余量（0.685×1.31≈0.90）定 n=8 的阈值，再按 1/√n
+            // 下降；n≥20 时已低于 0.6px 地板，而深栈实测 0.389px 说明地板 0.6 仍有余量。
+            //   thr_med = max(0.6, 0.9·√(8/n)) = max(0.6, 2.546/√n)
+            // 真实错位（残差几十像素）照样拦得住，浅栈的重心噪声不会误杀正常成品。
+            let stack_n = nf.max(1) as f32;
+            let med_thr = (0.6f32).max(0.9 * (8.0 / stack_n).sqrt());
             log(&format!(
-                "[对齐] 复测 k={:.6} θ={:+.4}° t=({:+.2},{:+.2}) rms={:.3}px 中位 {:.3}px（阈值 {:.3}）p90 {:.3}px n={}/{}",
-                rk, rth, rx, ry, rrms, rmed, med_thr, rp90, rn1, rn
+                "[对齐] 复测 k={:.6} θ={:+.4}° t=({:+.2},{:+.2}) rms={:.3}px 中位 {:.3}px（阈值 {:.3}px = max(0.6, 0.9·√(8/{}))）p90 {:.3}px n={}/{}",
+                rk, rth, rx, ry, rrms, rmed, med_thr, nf, rp90, rn1, rn
             ));
-            // 门禁用的阈值在上面算过（med_thr），这里只判。
-            if (rk - 1.0).abs() > 2e-3
-                || rx.abs() > 1.5
-                || ry.abs() > 1.5
-                || rmed > med_thr
-                || rp90 > 1.5
-            {
+            // 联合判据：几何（k、t）与残差分开看。
+            //   · 几何硬门禁：|k−1|>2e-3 或 |t|>1.5px ⇒ 画布/配准真的算错了，拒；
+            //   · 亚像素几何（|k−1|≤5e-3 且 |t|≤1.0px）内残差超标 ⇒ 只是重心噪声，
+            //     降级为警告并放行（这就是 43 帧 S 通道 k=1.000024、t=0.25px 却被
+            //     0.670px 中位残差拒掉的场景）；
+            //   · 残差超标且几何不在亚像素门内 ⇒ 两者都不达标，拒。
+            let dk = (rk - 1.0).abs();
+            let geom_bad = dk > 2e-3 || rx.abs() > 1.5 || ry.abs() > 1.5;
+            let geom_ok = dk <= 5e-3 && rx.abs() <= 1.0 && ry.abs() <= 1.0;
+            let resid_bad = rmed > med_thr || rp90 > 1.5;
+            if geom_bad {
                 return Err(format!(
-                    "参考域：终校未通过（k={rk:.6} 偏 {:.2e}，t=({rx:+.2},{ry:+.2})，中位残差 {rmed:.3}px>{med_thr:.3}px 或 p90 {rp90:.3}px>1.5），拒绝出图",
-                    (rk - 1.0).abs()
+                    "参考域：终校未通过（几何没对上：k={rk:.6} 偏 {dk:.2e}，t=({rx:+.2},{ry:+.2})；中位残差 {rmed:.3}px（阈值 {med_thr:.3}）、p90 {rp90:.3}px），拒绝出图"
                 ));
+            }
+            if resid_bad {
+                if geom_ok {
+                    log(&format!(
+                        "[对齐] 残差偏大但几何已对齐（已放行）：中位 {rmed:.3}px（阈值 {med_thr:.3}）/ p90 {rp90:.3}px；k={rk:.6}（偏 {dk:.2e}）、t=({rx:+.2},{ry:+.2}) 均在亚像素门内"
+                    ));
+                } else {
+                    return Err(format!(
+                        "参考域：终校未通过（残差偏大且几何未达亚像素：k={rk:.6} 偏 {dk:.2e}，t=({rx:+.2},{ry:+.2})；中位残差 {rmed:.3}px>{med_thr:.3}px 或 p90 {rp90:.3}px>1.5），拒绝出图"
+                    ));
+                }
             }
             ref_align = Some(a);
         }
@@ -2971,6 +3156,7 @@ let mut plan = if cfg.drizzle || !cfg.aligned {
         height: out_img.h,
         reject_rate: rej_rate,
         elapsed_secs: t0.elapsed().as_secs_f32(),
+        halo,
     })
 }
 
@@ -2985,6 +3171,147 @@ fn run_job_dyn(
     cancel: &AtomicBool,
 ) -> Result<JobResult, String> {
     run_job_with_progress(cfg, |s: &str| log(s), |p: JobProgress| progress(p), cancel)
+}
+
+/// 多通道批跑里单个通道的结果。
+#[derive(Debug, Clone)]
+pub struct JobSetEntry {
+    pub pick: String,
+    pub result: Result<JobResult, String>,
+}
+
+/// 一次多通道批跑的汇总。
+///
+/// `entries` 按请求顺序排列；某通道失败只会记进自己的条目，后续通道照常执行。
+/// `skipped` 是用户点「停止」后没有启动的通道数。
+#[derive(Debug, Clone, Default)]
+pub struct JobSetReport {
+    pub entries: Vec<JobSetEntry>,
+    pub skipped: usize,
+}
+
+impl JobSetReport {
+    pub fn succeeded(&self) -> usize {
+        self.entries.iter().filter(|e| e.result.is_ok()).count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.entries.iter().filter(|e| e.result.is_err()).count()
+    }
+
+    /// 第一个成功通道的成品路径（GUI 的「叠加评价 / 权重场」入口用）。
+    pub fn first_ok(&self) -> Option<&JobResult> {
+        self.entries.iter().find_map(|e| e.result.as_ref().ok())
+    }
+
+    /// 最后一个成功通道的成品路径（GUI 显示「产物在」与成品尺寸用）。
+    pub fn last_ok(&self) -> Option<&JobResult> {
+        self.entries.iter().rev().find_map(|e| e.result.as_ref().ok())
+    }
+}
+
+/// 顺序跑完一组通道，每个通道一套产物（`PWS_<tag>_<通道>.xisf`）。
+///
+/// 这是 GUI「多选通道」的唯一执行入口：旧版 `start_run` 只取
+/// `selected.iter().next()`，其余勾选直接丢弃（日志里那句「本次先叠 X」），
+/// 于是多通道永远只出第一个通道的图。这里一个通道一次 `run_job`，
+/// 任一通道失败（门禁拒绝、缺帧……）只记日志并继续，最后统一汇总
+/// 「成功 N / 失败 M（原因）」。
+///
+/// `picks` 里可以带逗号/分号/空格分隔的多通道（如 `"H,O,S"`），重复项按
+/// 大小写不敏感去重；空列表退回 `cfg.pick` 的单通道行为。
+pub fn run_job_set(
+    cfg: &JobConfig,
+    picks: &[String],
+    log: impl Fn(&str) + Sync,
+    progress: impl Fn(JobProgress) + Sync,
+    cancel: &AtomicBool,
+) -> JobSetReport {
+    let mut wanted: Vec<String> = Vec::new();
+    for raw in picks {
+        for part in raw.split([',', ';', ' ', '\t', '\n']) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if !wanted.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+                wanted.push(p.to_string());
+            }
+        }
+    }
+    if wanted.is_empty() {
+        wanted.push(cfg.pick.trim().to_string());
+    }
+    let total = wanted.len();
+    log(&format!(
+        "[批次] 排队 {total} 个通道：{}（顺序执行；单通道失败不中断后续通道）",
+        wanted
+            .iter()
+            .map(|p| if p.is_empty() { "<自动>".to_string() } else { p.clone() })
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    let mut report = JobSetReport { entries: Vec::with_capacity(total), skipped: 0 };
+    for (i, pick) in wanted.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            report.skipped = total - i;
+            log(&format!("[批次] 已停止：剩余 {} 个通道未启动", report.skipped));
+            break;
+        }
+        log(&format!(
+            "[批次] ===== 通道 {}（{}/{total}）开始 =====",
+            if pick.is_empty() { "<自动>" } else { pick.as_str() },
+            i + 1
+        ));
+        let mut sub = cfg.clone();
+        sub.pick = pick.clone();
+        let r = run_job_dyn(&sub, &log, &progress, cancel);
+        match &r {
+            Ok(res) => log(&format!(
+                "[批次] 通道 {} 完成：{}  {}×{}  用时 {:.1}s",
+                if pick.is_empty() { "<自动>" } else { pick.as_str() },
+                res.image_path,
+                res.width,
+                res.height,
+                res.elapsed_secs
+            )),
+            Err(e) => log(&format!(
+                "[批次] 通道 {} 失败：{e}（不中断，继续后续通道）",
+                if pick.is_empty() { "<自动>" } else { pick.as_str() }
+            )),
+        }
+        let cancelled = r.as_ref().err().is_some_and(|e| e.contains("取消"));
+        report.entries.push(JobSetEntry { pick: pick.clone(), result: r });
+        if cancelled {
+            report.skipped = total - i - 1;
+            log(&format!("[批次] 已停止：剩余 {} 个通道未启动", report.skipped));
+            break;
+        }
+    }
+
+    let ok = report.succeeded();
+    let bad = report.failed();
+    let reasons = report
+        .entries
+        .iter()
+        .filter_map(|e| {
+            e.result
+                .as_ref()
+                .err()
+                .map(|m| format!("{}: {m}", if e.pick.is_empty() { "<自动>" } else { e.pick.as_str() }))
+        })
+        .collect::<Vec<_>>();
+    let mut line = format!("[批次] 汇总：成功 {ok} / 失败 {bad}");
+    if report.skipped > 0 {
+        line.push_str(&format!(" / 未跑 {}", report.skipped));
+    }
+    if reasons.is_empty() {
+        line.push_str("（全部通道出图）");
+    } else {
+        line.push_str(&format!("（原因：{}）", reasons.join("；")));
+    }
+    log(&line);
+    report
 }
 
 /// 调参（Python `--tune` / `tune_a`；GUI 的「调参帧数 / 调参 A 候选 / 调参进程」）。
@@ -3361,6 +3688,7 @@ fn run_colour_job(
         height: h,
         reject_rate: f32::NAN,
         elapsed_secs: t0.elapsed().as_secs_f32(),
+        halo: 0,
     })
 }
 

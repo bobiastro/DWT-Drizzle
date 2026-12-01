@@ -35,8 +35,8 @@ pub mod job;
 
 pub use eval::{EvalReport, NpyMap, StatBlock, eval_product, find_aux, load_npy_f32, map_as_img};
 pub use job::{
-    CanvasSpec, JobConfig, JobProgress, JobResult, canvas_spec, probe_dims, run_job,
-    run_job_with_progress, stage_span,
+    CanvasSpec, JobConfig, JobProgress, JobResult, JobSetEntry, JobSetReport, canvas_spec,
+    probe_dims, run_job, run_job_set, run_job_with_progress, stage_span,
 };
 /// GUI 的「几何目录」自动填充复用它：WBPP 把 `.xdrz` 放在哪，`scan` 时就填哪。
 pub use dwt_rs::feat::find_xdrz_dir;

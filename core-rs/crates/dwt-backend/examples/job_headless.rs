@@ -10,7 +10,6 @@
 //! "the GUI left this box empty").
 
 use std::io::BufRead;
-use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -21,6 +20,16 @@ fn main() {
     let text = std::fs::read_to_string(&args[1]).expect("read cfg json");
     let v: serde_json::Value = serde_json::from_str(&text).expect("parse cfg json");
     let mut cfg = dwt_backend::JobConfig::default();
+    // `"picks": ["H","O","S"]` 走多通道顺序批跑；缺省时退回单通道 `pick`。
+    let picks: Vec<String> = v
+        .get("picks")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let obj = v.as_object().expect("cfg json must be an object");
     for (k, val) in obj {
         match k.as_str() {
@@ -84,9 +93,11 @@ fn main() {
             "edge_fix" => cfg.edge_fix = b(val),
             "edge_trim" => cfg.edge_trim = b(val),
             "edge_cover" => cfg.edge_cover = n(val),
-            "edge_halo" => cfg.edge_halo = val.as_u64().unwrap_or(16) as usize,
+            "edge_halo" => cfg.edge_halo = val.as_u64().unwrap_or(32) as usize,
+            "edge_halo_force" => cfg.edge_halo_force = b(val),
             "keep_frames" => cfg.keep_frames = b(val),
             "dump_sims" => {}
+            "picks" => {}
             other => panic!("unknown cfg key {other}"),
         }
     }
@@ -108,35 +119,48 @@ fn main() {
     let rss_peak = start_rss_sampler();
     let started = std::time::Instant::now();
     let out_dir = cfg.out.clone();
-    let r = dwt_backend::run_job(&cfg, |line| {
-        println!("{line}");
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-    });
-    match r {
-        Ok(res) => {
-            let peak_mb = rss_peak.load(std::sync::atomic::Ordering::Relaxed) as f64
-                / (1024.0 * 1024.0);
-            println!(
-                "[headless] ok path={} {}x{} frames={} reject={:.4} elapsed={:.1}s wall={:.1}s peak_rss={:.2} GB",
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let report = dwt_backend::run_job_set(
+        &cfg,
+        &picks,
+        |line| {
+            println!("{line}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        },
+        |_p| {},
+        &cancel,
+    );
+    let peak_mb = rss_peak.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    for e in &report.entries {
+        match &e.result {
+            Ok(res) => println!(
+                "[headless] ok pick={} path={} {}x{} frames={} reject={:.4} elapsed={:.1}s",
+                e.pick,
                 res.image_path,
                 res.width,
                 res.height,
                 res.frames,
                 res.reject_rate,
-                res.elapsed_secs,
-                started.elapsed().as_secs_f32(),
-                peak_mb / 1024.0
-            );
-            if let Some(p) = dump_sims {
-                let _ = std::fs::write(p, format!("{}\n", out_dir));
-            }
-            let _ = Path::new(&res.image_path);
+                res.elapsed_secs
+            ),
+            Err(err) => println!("[headless] fail pick={} error={err}", e.pick),
         }
-        Err(e) => {
-            println!("[headless] error: {e}");
-            std::process::exit(1);
-        }
+    }
+    println!(
+        "[headless] set ok={} failed={} skipped={} wall={:.1}s peak_rss={:.2} GB",
+        report.succeeded(),
+        report.failed(),
+        report.skipped,
+        started.elapsed().as_secs_f32(),
+        peak_mb / 1024.0
+    );
+    if report.succeeded() == 0 {
+        std::process::exit(1);
+    }
+    if let Some(p) = dump_sims {
+        let _ = std::fs::write(p, format!("{}
+", out_dir));
     }
     // Keep stdin unused-but-referenced so the example builds on all targets.
     let _ = std::io::stdin().lock();
