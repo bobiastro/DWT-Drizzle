@@ -615,6 +615,11 @@ fn scatter_band(
                 Some(s) => s[y * fw + x],
                 None => frame.d[y * fw + x],
             };
+            // 无效样本（NaN / inf）不得参与加权：`raw * wt` 会把 NaN 直接写进
+            // `num`，而 `den` 照样累加，成品就在边界拖出一条噪声带。
+            if !raw.is_finite() {
+                continue;
+            }
             let v = raw * wt;
             for oy_i in y0..y1 {
                 let wy = overlap(fp, oy_i as f32 + 0.5 - cy);

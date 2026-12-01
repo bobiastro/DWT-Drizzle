@@ -259,6 +259,9 @@ fn stack_band(
                 let mut weight_square_sum = 0.0;
                 for (column, sample) in row.iter().enumerate() {
                     if sample.area == 0.0
+                        // 无效样本不得以权重参与：否则「没数据」会被当成 0 值样本，
+                        // 边缘越界像素按权重把平均拉偏（成品 NaN=0 却仍有暗/条纹带的来源）。
+                        || !sample.value.is_finite()
                         || (apply && Some(column) != closest && deviations[column] > threshold)
                     {
                         continue;

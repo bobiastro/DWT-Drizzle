@@ -81,6 +81,10 @@ fn main() {
             "ln" => cfg.ln = b(val),
             "match_path" => cfg.match_path = s(val),
             "match_scale" => cfg.match_scale = b(val),
+            "edge_fix" => cfg.edge_fix = b(val),
+            "edge_trim" => cfg.edge_trim = b(val),
+            "edge_cover" => cfg.edge_cover = n(val),
+            "edge_halo" => cfg.edge_halo = val.as_u64().unwrap_or(16) as usize,
             "keep_frames" => cfg.keep_frames = b(val),
             "dump_sims" => {}
             other => panic!("unknown cfg key {other}"),

@@ -85,6 +85,13 @@ pub struct Params {
     /// 内存预算（MB）：`0` = 自动。留空/0 时后端按可用内存自己决定
     /// 「分带行数 / 排异整幅还是分带 / 并发帧组 / 帧驻留还是落盘」。
     pub mem_budget: String,
+    /// 累加画布向外扩的 halo（像素）：终校重采样落在框外的样本改吃 halo 里的真数据，
+    /// 不再被 `refwarp::warp` clamp 成复制行/列。0 = 关（老行为）。
+    pub edge_halo: String,
+    /// 覆盖率内缩阈值（配合 `edge_trim`）：ncov 低于 `edge_cover × 中位` 的外圈才内缩。
+    pub edge_cover: String,
+    /// 是否按覆盖率裁掉不足的外圈。默认 false —— 成品必须与输出网格逐像素同尺寸。
+    pub edge_trim: bool,
 }
 
 impl Default for Params {
@@ -159,6 +166,9 @@ impl Default for Params {
             pick: "H".into(),
             b: "2".into(),
             mem_budget: "0".into(),
+            edge_halo: "32".into(),
+            edge_cover: "0.95".into(),
+            edge_trim: false,
         }
     }
 }
@@ -406,6 +416,12 @@ impl Params {
         if let Some(v) = get("cfa_drizzle_scale") {
             self.cfa_drizzle_scale = v;
         }
+        if let Some(v) = get("edge_halo") {
+            self.edge_halo = v;
+        }
+        if let Some(v) = get("edge_cover") {
+            self.edge_cover = v;
+        }
         // 老配置里可能存着 `superpixel`（2.7.132-D 已从下拉移除）。不映射回
         // bilinear 的话，`choice_row` 一个按钮都选不中，界面上看起来像「没设」。
         if self.cfa_debayer.trim().eq_ignore_ascii_case("superpixel") {
@@ -422,6 +438,7 @@ impl Params {
         self.cfa_drizzle = get_bool("cfa_drizzle", self.cfa_drizzle);
         self.ln = get_bool("ln", self.ln);
         self.match_scale = get_bool("match_scale", self.match_scale);
+        self.edge_trim = get_bool("edge_trim", self.edge_trim);
     }
 
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
@@ -486,6 +503,8 @@ impl Params {
         put_s("cfa_drizzle_scale", &self.cfa_drizzle_scale);
         put_s("pick", &self.pick);
         put_s("B", &self.b);
+        put_s("edge_halo", &self.edge_halo);
+        put_s("edge_cover", &self.edge_cover);
         for (k, v) in [
             ("drizzle", self.drizzle),
             ("native_1x", self.native_1x),
@@ -498,6 +517,7 @@ impl Params {
             ("cfa_drizzle", self.cfa_drizzle),
             ("ln", self.ln),
             ("match_scale", self.match_scale),
+            ("edge_trim", self.edge_trim),
         ] {
             t.insert(k.to_string(), toml::Value::Boolean(v));
         }
@@ -528,6 +548,14 @@ impl Params {
         c.b = f32v(&self.b, "S 指数 B")?;
         c.flux_pow = f32v(&self.flux_pow, "吞吐权重")?;
         c.fwhm_search = usizev(&self.fwhm_search, 32);
+        // 边缘修复：halo 默认 32（终校 |t| ≈ 6 px + 旋转楔形，16 会剩 19 px 越界），
+        // 覆盖率内缩默认关——成品必须与输出网格逐像素同尺寸。
+        c.edge_halo = usizev(&self.edge_halo, 32);
+        c.edge_cover = f32v(&self.edge_cover, "覆盖率内缩阈值")?;
+        if c.edge_cover <= 0.0 || c.edge_cover > 1.0 {
+            c.edge_cover = 0.95;
+        }
+        c.edge_trim = self.edge_trim;
         // 0 = 自动：后端探测可用内存后自己定预算。
         c.mem_budget = usizev(&self.mem_budget, 0) as u64;
         c.gpu = self.gpu.clone();
@@ -637,7 +665,7 @@ mod tests {
             "env_eps", "env_p", "r_win", "r_k", "fwhm_search", "star_grow_pct", "r_floor",
             "c_star", "snr_clip", "tune", "tune_jobs", "frames_dir", "keep_frames",
             "sharp_tiles", "center", "cfa_drizzle", "cfa_drizzle_scale", "ln", "match_scale",
-            "pick", "B",
+            "pick", "B", "edge_halo", "edge_cover", "edge_trim",
         ] {
             assert!(text.contains(&format!("{key} =")), "missing {key}");
         }

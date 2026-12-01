@@ -310,6 +310,15 @@ pub struct JobConfig {
     pub xdrz: String,
     pub match_path: String,
     pub match_scale: bool,
+    /// 终校 warp 的越界采样：`false` = 老行为（clamp，边缘出现整行/整列复制带，
+    /// 也就是用户报的「梳状边」）。
+    pub edge_fix: bool,
+    /// 边缘修复后把不足覆盖的外圈**裁掉**（`false` = 只置 NaN，尺寸与参考保持一致）。
+    pub edge_trim: bool,
+    /// 覆盖内缩阈值：`ncov < 比值 · median(ncov)` 的外圈算「不足覆盖」，默认 0.95。
+    pub edge_cover: f32,
+    /// 累加画布向外扩的 halo 像素数（0 = 老行为，边界只能收到框内 drop）。
+    pub edge_halo: usize,
 }
 
 impl Default for JobConfig {
@@ -387,6 +396,10 @@ impl Default for JobConfig {
             xdrz: String::new(),
             match_path: String::new(),
             match_scale: false,
+            edge_fix: true,
+            edge_trim: false,
+            edge_cover: 0.95,
+            edge_halo: 32,
         }
     }
 }
@@ -459,6 +472,21 @@ pub use dwt_rs::canvas::{CanvasSpec, canvas_spec};
 /// 参考域终校的稳健残差：以 `res` 把参考星点投到成品星点上做 1:1 最近邻，
 /// 返回 (中位残差, 90 分位残差, 匹配数)。`estimate` 给的 rms 会把密集星场里的
 /// 错配也算进去（8 px 容差时尤其明显），用它当门会误杀本质已对齐的成品。
+
+/// 星点检测用的「NaN 免费」副本：成品可以合法地留 NaN（终校 warp 之后画布外的
+/// 边角、覆盖不足的角块），但 `build_star_table` 的 `box_filter`/`gaussian_filter`
+/// 会把这些 NaN 摊到 31 px 半径里，甚至把 σ 估计变成 NaN ⇒ 整幅一个星点都检测
+/// 不到、复测直接判「星点对不上」。所以检测前先把非有限值填成天空值。
+fn nanless(img: &Img, fill: f32) -> Img {
+    let mut d = img.d.clone();
+    for v in &mut d {
+        if !v.is_finite() {
+            *v = fill;
+        }
+    }
+    Img { w: img.w, h: img.h, d }
+}
+
 fn residual_stats(
     rc: &[(f32, f32, f32)],
     oc: &[(f32, f32, f32)],
@@ -1776,7 +1804,7 @@ pub fn run_job_with_progress(
                 }
             }
         }
-let plan = if cfg.drizzle || !cfg.aligned {
+let mut plan = if cfg.drizzle || !cfg.aligned {
         match canvas_spec(&cfg.frame) {
             CanvasSpec::Auto => Plan::new_sim(cw, ch, &sims, out_scale, 1.0, None),
             CanvasSpec::Size(w, h) => {
@@ -1807,12 +1835,34 @@ let plan = if cfg.drizzle || !cfg.aligned {
     } else {
         Plan::new(cw, ch, &[0.0], &[0.0], 1.0, 0.0)
     };
+    // ---- 累加画布 halo（物理层消「梳状边」）--------------------------------
+    // 之前 `plan.w/h` 就等于参考矩形：边界那一列输出像素只能收到「落点中心落在
+    // 框内」的 drop，而各帧有效域边界各不相同 ⇒ 每列/每行参与帧数成阶梯，边界
+    // 就出现细密条纹（梳状调制，星点被拉成短线）。
+    // 现在把**累加**画布向外各扩 `edge_halo` 像素（ox/oy 同步 +H，坐标语义不变），
+    // 落进扩框的 drop 全部参与累加；结束只取中间 `out_w×out_h` 那块 —— 输出尺寸
+    // 与参考矩形逐像素对应，边界像素拿到的是完整的一组 drop。
+    let out_w = plan.w;
+    let out_h = plan.h;
+    let halo = if cfg.drizzle && cfg.edge_halo > 0 { cfg.edge_halo } else { 0 };
+    if halo > 0 {
+        plan = Plan {
+            s: plan.s,
+            ox: plan.ox + halo as f32,
+            oy: plan.oy + halo as f32,
+            w: plan.w + 2 * halo,
+            h: plan.h + 2 * halo,
+        };
+    }
     log(&format!(
-        "[drizzle] 输出 {}×{} 倍率 {:.3} pixfrac {}（输出网格: {}）",
-        plan.w,
-        plan.h,
+        "[drizzle] 输出 {out_w}×{out_h} 倍率 {:.3} pixfrac {}{}（输出网格: {}）",
         plan.s,
         cfg.drizzle_pix,
+        if halo > 0 {
+            format!(" halo {halo} → 累加画布 {}×{}，已裁回", plan.w, plan.h)
+        } else {
+            String::new()
+        },
         if cfg.frame.trim().is_empty() { "自动".to_string() } else { cfg.frame.trim().to_string() }
     ));
     {
@@ -2288,7 +2338,18 @@ let plan = if cfg.drizzle || !cfg.aligned {
         log(&format!("[叠加] 1× 网格，排异率 {:.2}%", rej_rate * 100.0));
     }
 
-    let mut out_img = if cfg.drizzle || !cfg.aligned { acc.finish() } else { acc.finish() };
+    // halo：累加画布比参考矩形大一圈，但**这里先不裁**——终校 warp 要在 halo 里
+    // 取边界样本（`t≈-6px` 时最上面几行本来就落在框外，halo 里才有真数据）。
+    // `out_img` 只用于星点检测/拟合（与参考同坐标），`big_img` 留作 warp 的源。
+    let full_img = if cfg.drizzle || !cfg.aligned { acc.finish() } else { acc.finish() };
+    let (mut out_img, big_img) = if halo > 0 {
+        (full_img.crop(halo, halo, out_w, out_h), Some(full_img))
+    } else {
+        (full_img, None)
+    };
+    if halo > 0 {
+        log(&format!("[画布] 输出 {out_w}×{out_h}（halo {halo}，已裁回）"));
+    }
 
     // ---- 参考域终校 --------------------------------------------------------
     // `CanvasSpec::File` 只借了参考产品的**尺寸**；`.xdrz` 与逐帧星点都不表达
@@ -2365,10 +2426,20 @@ let plan = if cfg.drizzle || !cfg.aligned {
                     ],
                 ],
             };
-            out_img = dwt_rs::refwarp::warp(&out_img, &a, f32::NAN);
+            // halo>0：源是 halo 画布，采样坐标整体 +halo，warp 完只取参考矩形那块。
+            let mut a_src = a;
+            if halo > 0 {
+                a_src.a[0][2] += halo as f64;
+                a_src.a[1][2] += halo as f64;
+            }
+            out_img = match big_img.as_ref() {
+                Some(b) => dwt_rs::refwarp::warp(b, &a_src, f32::NAN).crop(0, 0, out_w, out_h),
+                None => dwt_rs::refwarp::warp(&out_img, &a, f32::NAN),
+            };
             // 复测：重采样后再对一次，残差必须收敛到亚像素，否则报错。
-            let wst = dwt_rs::detect::build_star_table(&out_img, 400, 26, 25.0);
-            let wc = dwt_rs::register::centroids(&out_img, &wst, 8);
+            let det = nanless(&out_img, sky_level as f32);
+            let wst = dwt_rs::detect::build_star_table(&det, 400, 26, 25.0);
+            let wc = dwt_rs::register::centroids(&det, &wst, 8);
             let res = dwt_rs::register::estimate(&rc, &wc, 1.5);
             let (rk, rth, rx, ry, rrms, rn) = match res {
                 Some(r) => (r.k, r.theta, r.ux, r.uy, r.rms, r.n),
@@ -2414,7 +2485,11 @@ let plan = if cfg.drizzle || !cfg.aligned {
 
     // Effective sample count: `N_eff = (Σw)² / Σw²`, both moments accumulated
     // once per (frame, output pixel) — so equal weights give exactly `cov`.
-    let mut neff = vec![0.0f32; out_img.d.len()];
+    let n_big = plan.w * plan.h;
+    let mut neff = vec![0.0f32; if cfg.drizzle || !cfg.aligned { sw_num.len() } else { n_big }];
+    if neff.len() != n_big {
+        neff = vec![0.0f32; n_big];
+    }
     if cfg.drizzle || !cfg.aligned {
         for p in 0..neff.len() {
             let w = sw_num[p];
@@ -2431,22 +2506,174 @@ let plan = if cfg.drizzle || !cfg.aligned {
     // The drizzle path accumulates it per output pixel; the 1× path does not,
     // so count the finite frames there (Python always writes `_ncov.npy`).
     let mut cov: Vec<f32> = acc.cov.clone();
-    if cov.len() != out_img.d.len() || cov.iter().all(|v| *v <= 0.0) {
-        cov = image::coverage_count(whole_stack(&mut whole, &frames), out_img.w, out_img.h);
+    if cov.len() != n_big || cov.iter().all(|v| *v <= 0.0) {
+        cov = image::coverage_count(whole_stack(&mut whole, &frames), plan.w, plan.h);
     }
-    if cov.len() != out_img.d.len() {
-        cov = vec![nf as f32; out_img.d.len()];
+    if cov.len() != n_big {
+        cov = vec![nf as f32; n_big];
     }
 
     // 终校重采样过的成品，配套的 neff / cov 必须跟着同一套采样走，否则
     // `_ncov.npy` / 覆盖率裁边与成品错位（诊断量会骗人）。
+    // halo>0 时：源是 halo 画布，采样坐标整体平移 +halo，warp 完之后只取
+    // `out_w×out_h`（= 参考矩形）——边界样本因此来自 halo 里的真数据，而不是
+    // clamp 出来的复制带，也不会因为「框外没数据」留一圈 NaN。
+    let mut a_src = dwt_rs::refwarp::Affine { a: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] };
+    let (src_w, src_h) = match big_img.as_ref() {
+        Some(b) => {
+            a_src = *ref_align.as_ref().unwrap_or(&a_src);
+            a_src.a[0][2] += halo as f64;
+            a_src.a[1][2] += halo as f64;
+            (b.w, b.h)
+        }
+        None => {
+            a_src = *ref_align.as_ref().unwrap_or(&a_src);
+            (plan.w, plan.h)
+        }
+    };
     if let Some(a) = ref_align.as_ref() {
-        let (w, h) = (out_img.w, out_img.h);
-        let nw = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: neff.clone() }, a, 0.0);
+        let (w, h) = (plan.w, plan.h);
+        let nw = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: neff.clone() }, &a_src, 0.0);
+        let cw_ = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: cov.clone() }, &a_src, 0.0);
         neff = nw.d;
-        let cw_ = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: cov.clone() }, a, 0.0);
         cov = cw_.d;
-        let _ = (w, h);
+        if halo > 0 {
+            let cut = |src: &[f32], stride: usize| -> Vec<f32> {
+                let mut dst = Vec::with_capacity(out_w * out_h);
+                for y in 0..out_h {
+                    dst.extend_from_slice(&src[y * stride..y * stride + out_w]);
+                }
+                dst
+            };
+            neff = cut(&neff, plan.w);
+            cov = cut(&cov, plan.w);
+            let _ = a;
+        }
+    }
+
+    // ---- 边缘修复（终校 warp 的越界采样）-----------------------------------
+    // `refwarp::warp` 把出界采样 clamp 到 `0` / `w-1`：平移 `t=(tx,ty)` 有几像素，
+    // 就有几整行/整列被复制成同一行/同一列；再叠上旋转（`sy` 随 `x` 缓变），边缘
+    // 出现 20–40 px 宽、细密条纹、星点被拉成短线的「梳状带」——成品上看到的就是
+    // 这个，不是覆盖不足（NaN 一直是 0）。这里把越界像素置 NaN（不伪造数据），
+    // 再按覆盖阈值收掉「不足覆盖」的外圈；`edge_trim` 决定裁掉还是只置 NaN。
+    let mut trim = (0usize, 0usize, 0usize, 0usize);
+    if let Some(a) = ref_align.as_ref() {
+        if cfg.edge_fix {
+            let (w, h) = (out_img.w, out_img.h);
+            let geo = dwt_rs::refwarp::mask_outside_dims(&mut out_img, &a_src, src_w, src_h);
+            let mut ni = dwt_rs::image::Img { w, h, d: std::mem::take(&mut neff) };
+            dwt_rs::refwarp::mask_outside_dims(&mut ni, &a_src, src_w, src_h);
+            neff = ni.d;
+            let mut ci = dwt_rs::image::Img { w, h, d: std::mem::take(&mut cov) };
+            dwt_rs::refwarp::mask_outside_dims(&mut ci, &a_src, src_w, src_h);
+            cov = ci.d;
+            log(&format!(
+                "[边] 终校越界采样 上{}/下{}/左{}/右{} px 已置 NaN（不再 clamp 成复制带）",
+                geo.0, geo.1, geo.2, geo.3
+            ));
+            // 覆盖阈值：逐行/逐列均值低于 `edge_cover × median(ncov)` 的整条收掉。
+            // 用行/列均值而不是单点分位：单点会被个别块的相位针孔拉低，
+            // 行/列均值反映的是「这一条到底有没有数据」。
+            let ratio = if cfg.edge_cover > 0.0 && cfg.edge_cover < 1.0 { cfg.edge_cover } else { 0.95 };
+            let mut samp: Vec<f32> = cov.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+            if !samp.is_empty() {
+                samp.sort_by(f32::total_cmp);
+                let med = samp[samp.len() / 2];
+                let thr = ratio * med;
+                let row_mean: Vec<f32> = (0..h)
+                    .map(|y| {
+                        let row = &cov[y * w..(y + 1) * w];
+                        let mut s = 0.0f64;
+                        let mut n = 0usize;
+                        for v in row {
+                            if v.is_finite() {
+                                s += f64::from(*v);
+                                n += 1;
+                            }
+                        }
+                        if n == 0 { 0.0 } else { (s / n as f64) as f32 }
+                    })
+                    .collect();
+                let col_mean: Vec<f32> = (0..w)
+                    .map(|x| {
+                        let mut s = 0.0f64;
+                        let mut n = 0usize;
+                        for y in 0..h {
+                            let v = cov[y * w + x];
+                            if v.is_finite() {
+                                s += f64::from(v);
+                                n += 1;
+                            }
+                        }
+                        if n == 0 { 0.0 } else { (s / n as f64) as f32 }
+                    })
+                    .collect();
+                let lim_y = h / 4;
+                let lim_x = w / 4;
+                let mut t = 0usize;
+                while t < lim_y && row_mean[t] < thr {
+                    t += 1;
+                }
+                let mut b = 0usize;
+                while b < lim_y && row_mean[h - 1 - b] < thr {
+                    b += 1;
+                }
+                let mut l = 0usize;
+                while l < lim_x && col_mean[l] < thr {
+                    l += 1;
+                }
+                let mut r = 0usize;
+                while r < lim_x && col_mean[w - 1 - r] < thr {
+                    r += 1;
+                }
+                log(&format!(
+                    "[裁边] 内缩 上{t}/下{b}/左{l}/右{r} px（覆盖 <{:.0}%）",
+                    ratio * 100.0
+                ));
+                trim = (t, b, l, r);
+                // 只有显式 `edge_trim` 才真把「覆盖不足」的外圈置 NaN：覆盖率低
+                // 不等于像素坏了（drizzle 本来就按覆盖率加权），而在成品上挖一圈
+                // 几百 px 的 NaN 边框只会换来新的丑。诊断量照常打印。
+                if cfg.edge_trim && trim != (0, 0, 0, 0) {
+                    let (t, b, l, r) = trim;
+                    for y in 0..h {
+                        let bad = y < t || y >= h - b;
+                        let row = &mut out_img.d[y * w..(y + 1) * w];
+                        if bad {
+                            row.fill(f32::NAN);
+                        } else {
+                            for x in 0..l.min(w) {
+                                row[x] = f32::NAN;
+                            }
+                            for x in (w.saturating_sub(r))..w {
+                                row[x] = f32::NAN;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cfg.edge_trim && trim != (0, 0, 0, 0) {
+        let (t, b, l, r) = trim;
+        let (w, h) = (out_img.w, out_img.h);
+        let (nw, nh) = (w - l - r, h - t - b);
+        if nw >= 64 && nh >= 64 {
+            out_img = out_img.crop(l, t, nw, nh);
+            let cut = |src: &Vec<f32>| -> Vec<f32> {
+                let mut dst = Vec::with_capacity(nw * nh);
+                for y in t..(t + nh) {
+                    dst.extend_from_slice(&src[y * w + l..y * w + l + nw]);
+                }
+                dst
+            };
+            neff = cut(&neff);
+            cov = cut(&cov);
+            log(&format!(
+                "[边] 裁掉不足覆盖外圈：{w}×{h} → {nw}×{nh}（上{t}/下{b}/左{l}/右{r}）；`edge_trim=false` 可只置 NaN 保留原尺寸"
+            ));
+        }
     }
 
     // ---- auto crop (Python `cropcover.crop_box`) --------------------------
@@ -2504,7 +2731,8 @@ let plan = if cfg.drizzle || !cfg.aligned {
         // grid (plan.s ×), so detect the probes in the product itself — that is
         // what the CLI does (`crates/dwt-rs/src/main.rs`:2951-2958) and why the
         // old number (8.25 px) was not comparable to the CLI's 5.92 px.
-        let probe = detect::build_star_table(&out_img, 80, 26, 25.0);
+        let det = nanless(&out_img, sky_level as f32);
+        let probe = detect::build_star_table(&det, 80, 26, 25.0);
         let v = if probe.is_empty() {
             f32::NAN
         } else {

@@ -282,6 +282,101 @@ pub fn warp(img: &Img, a: &Affine, fill: f32) -> Img {
     Img::from_vec(w, h, d)
 }
 
+/// 一行输出在**源画布内**的 x 闭区间 `[lo, hi]`（四 tap 全在界内才留）。
+///
+/// 为什么要它：`warp` 把越界采样 clamp 到 `0` / `w-1`。平移 `t=(tx,ty)` 有
+/// 十几像素时，那十几个「整行/整列」被 clamp 成**同一行/同一列**，再叠加旋转
+/// （`sy` 随 `x` 缓变）就变成边缘那条 20–40 px 宽、细密条纹、星点被拉成短线
+/// 的「梳状带」——成品里看到的就是这个，不是覆盖不足。
+///
+/// 这里给出越界的几何边界，调用方据此把越界像素置 NaN（不伪造数据）并可裁掉。
+pub fn valid_span(a: &Affine, w: usize, h: usize, y: usize) -> Option<(usize, usize)> {
+    let (wf, hf) = ((w - 1) as f64, (h - 1) as f64);
+    let yf = y as f64;
+    // sx(x) = p1·x + q1 ； sy(x) = p2·x + q2
+    let (p1, q1) = (a.a[0][0], a.a[0][1] * yf + a.a[0][2]);
+    let (p2, q2) = (a.a[1][0], a.a[1][1] * yf + a.a[1][2]);
+    let mut lo = 0.0f64;
+    let mut hi = (w - 1) as f64;
+    for &(p, q, lim) in &[(p1, q1, wf), (p2, q2, hf)] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 || q > lim {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((-q) / p, (lim - q) / p);
+        let (u, v) = if u <= v { (u, v) } else { (v, u) };
+        lo = lo.max(u);
+        hi = hi.min(v);
+    }
+    let lo = lo.max(0.0).ceil();
+    let hi = hi.min((w - 1) as f64).floor();
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return None;
+    }
+    Some((lo as usize, hi as usize))
+}
+
+/// 逐行把越界像素写成 NaN（可选：同时给人读的四边内缩量）。
+///
+/// `insets` = 四边各有**整行/整列**完全越界的数量，用于日志与裁边起点；
+/// 角上因旋转造成的不完整部分由覆盖阈值那一层收掉。
+pub fn mask_outside(img: &mut Img, a: &Affine) -> (usize, usize, usize, usize) {
+    mask_outside_dims(img, a, img.w, img.h)
+}
+
+/// 同 [`mask_outside`]，但「源画布」尺寸可以不同于 `img` 的尺寸：累加画布带 halo、
+/// 成品裁回中间时，采样坐标落在 halo 画布上，越界判据也必须按 halo 画布算。
+pub fn mask_outside_dims(img: &mut Img, a: &Affine, sw: usize, sh: usize) -> (usize, usize, usize, usize) {
+    let (w, h) = (img.w, img.h);
+    let mut row_lo = vec![0usize; h];
+    let mut row_hi = vec![0usize; h];
+    let mut row_empty = vec![true; h];
+    for y in 0..h {
+        match valid_span(a, sw, sh, y) {
+            Some((lo, hi)) => {
+                row_lo[y] = lo;
+                row_hi[y] = hi;
+                row_empty[y] = false;
+            }
+            None => row_empty[y] = true,
+        }
+    }
+    img.d.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        if row_empty[y] {
+            row.fill(f32::NAN);
+            return;
+        }
+        let (lo, hi) = (row_lo[y], row_hi[y]);
+        for (x, v) in row.iter_mut().enumerate() {
+            if x < lo || x > hi {
+                *v = f32::NAN;
+            }
+        }
+    });
+    let top = row_empty.iter().take_while(|e| **e).count();
+    let bottom = row_empty.iter().rev().take_while(|e| **e).count();
+    // 左右内缩取「内接矩形」：所有非空行的 lo 取最大、hi 取最小，裁掉之后
+    // 每一行都还有完整数据（旋转造成的角上缺块因此落在矩形外）。
+    let mut left = 0usize;
+    let mut right = 0usize;
+    let mut first = true;
+    let mut hi_min = w - 1;
+    for y in 0..h {
+        if row_empty[y] {
+            continue;
+        }
+        left = left.max(row_lo[y]);
+        hi_min = hi_min.min(row_hi[y]);
+        first = false;
+    }
+    if !first {
+        right = (w - 1).saturating_sub(hi_min);
+    }
+    (top, bottom, left, right)
+}
+
 /// 参考图上取一撮星做「参考侧」星表；调用方负责检测（`build_star_table`）。
 /// 这里只做「成品 → 参考」的一次性精修，返回修完的图像与日志。
 pub fn refine(

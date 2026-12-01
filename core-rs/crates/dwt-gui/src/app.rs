@@ -1688,6 +1688,24 @@ impl DrizzleApp {
                     theme::text_row(ui, "排异 κ（高级）", &mut self.params.rej_k, "3.5σ，越大越保守");
                     theme::text_row(ui, "清晰度 A（高级）", &mut self.params.a, "与常用页同步");
                     theme::text_row(ui, "星点数（高级）", &mut self.params.n_star, "与常用页同步");
+                    theme::text_row(
+                        ui,
+                        "边缘修复 halo",
+                        &mut self.params.edge_halo,
+                        "累加画布向外扩 N 像素（默认 32，0=关）：终校重采样吃 halo 里的真数据，不再把越界样本 clamp 成复制行/列",
+                    );
+                    theme::text_row(
+                        ui,
+                        "覆盖率阈值",
+                        &mut self.params.edge_cover,
+                        "配合下一项：ncov 低于「阈值 × 中位」的外圈才算覆盖不足（默认 0.95）",
+                    );
+                    theme::check_row(
+                        ui,
+                        "覆盖率内缩（默认关）",
+                        &mut self.params.edge_trim,
+                        "按 ncov 裁掉覆盖不足的外圈——会改变输出尺寸，只在需要内圈成品时打开",
+                    );
             }
         });
     }
