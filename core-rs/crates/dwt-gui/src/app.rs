@@ -95,6 +95,14 @@ const DUMP_DEADLINE: Duration = Duration::from_secs(60);
 const LOG_MAX: usize = 20000;
 /// 日志区每行高度（像素）。用定高虚拟化滚动，20000 行也不卡。
 const LOG_ROW_H: f32 = 16.0;
+/// 日志视口高度（像素）。**定高**而不是 `max_height`：日志卡整张都在页面的
+/// `ScrollArea` 里，而 `ScrollArea::begin` 会把子 ui 的 `content_max_size` 压成
+/// 视口高度，于是 `available_height()` 只剩「页面剩余空间」，日志框会被挤成几十
+/// 像素、看起来像「内容被截断、滚不动」。这里先把 rect 占好，再在 rect 里画。
+const LOG_VIEW_H: f32 = 300.0;
+/// 日志区滚轮倍率。egui 0.31 没有 `ScrollArea::wheel_scroll_multiplier`，所以
+/// 在滚动区自己读 `smooth_scroll_delta` 之前把指针悬停其上的 delta 放大。
+const LOG_WHEEL_MUL: f32 = 2.5;
 
 static DUMP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -133,6 +141,57 @@ pub fn set_dump_dir(dir: PathBuf) {
 /// 不再因为折叠线把 Drizzle 卡片截掉。
 pub fn dump_mode() -> bool {
     DUMP_DIR.get().is_some()
+}
+
+// ───────────────────── 自检模式（DWT_SELFTEST=<目录>） ─────────────────────
+
+/// 自检要伪造的日志行数：≥500 行，才谈得上「滚到底」。
+const SELFTEST_LINES: usize = 600;
+
+static SELFTEST_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 由 `main` 在 `run_native` 之前调用。
+pub fn set_selftest_dir(dir: PathBuf) {
+    let _ = SELFTEST_DIR.set(dir);
+}
+
+pub fn selftest_mode() -> bool {
+    SELFTEST_DIR.get().is_some()
+}
+
+/// `DWT_SELFTEST` 自检：不靠人点，自己把三个问题各走一遍——
+/// ① 灌 600 行日志，强制滚到顶/底，量 offset 与 max_offset 并截图；
+/// ② 跑一次 3 帧小叠加，跑完后连扫两次通道，证明状态机复位；
+/// ③ 把每一步的实测数字写进 `_selftest_report.txt`。
+///
+/// 和 `--dump-pages` 的分工：那个只截静态页，这个会真的驱动状态机。
+struct SelfTest {
+    dir: PathBuf,
+    step: u8,
+    wait: u32,
+    lines: Vec<String>,
+    t0: Instant,
+    shots: Vec<String>,
+}
+
+impl SelfTest {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, step: 0, wait: 0, lines: Vec::new(), t0: Instant::now(), shots: Vec::new() }
+    }
+
+    fn write_report(&self) -> PathBuf {
+        let p = self.dir.join("_selftest_report.txt");
+        let mut s = String::new();
+        s.push_str(&format!("DWT · Drizzle {} 自检报告\n", license::VERSION));
+        s.push_str(&format!("耗时 {:.2} s\n", self.t0.elapsed().as_secs_f32()));
+        for l in &self.lines {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s.push_str(&format!("截图：{}\n", self.shots.join(" ")));
+        let _ = std::fs::write(&p, s);
+        p
+    }
 }
 
 struct DumpPages {
@@ -181,6 +240,11 @@ pub struct DrizzleApp {
     log_dropped: usize,
     /// 是否自动跟随到底部；用户手动上滚即自动置 false。
     log_follow: bool,
+    /// 日志滚动区上一帧的实测 `(offset, max_offset, 视口高, 行数)`：
+    /// 给 `--self-test` 断言「能滚到底 / 能滚回顶」，也给报告留证。
+    log_metrics: (f32, f32, f32, usize),
+    /// 「扫描通道」按钮旁常显的上次结果（`882 帧 / 6 个通道 · 17:31:47`）。
+    scan_info: String,
     /// 三个自动填充项被手工改过吗（改过就不再被扫描覆盖）。
     grid_manual: bool,
     xdrz_manual: bool,
@@ -215,6 +279,16 @@ pub struct DrizzleApp {
     frames: u32,
     /// `Some(..)` = 自证模式：不靠人点，自己切页截图然后退出。
     dump: Option<DumpPages>,
+    /// `DWT_SELFTEST` 自检状态机。
+    selftest: Option<SelfTest>,
+    /// 自检：下一张截图的落盘路径（收到 `Event::Screenshot` 后写盘再清空）。
+    shot_after: Option<PathBuf>,
+    /// 自检：本帧把日志滚动区强制到这个 offset（`Some(1e9)` = 直接到底）。
+    force_log_offset: Option<f32>,
+    /// 「扫描通道」按钮的屏幕矩形（自检用来判断它有没有被运行监控窗盖住）。
+    scan_btn_rect: Option<egui::Rect>,
+    /// 自检：第一次扫描前的（通道数, 选中数），用来对比两次扫描。
+    selftest_scan_before: Option<(usize, usize)>,
 }
 
 impl DrizzleApp {
@@ -239,8 +313,8 @@ impl DrizzleApp {
                 "maps" | "权重场" => Tab::Maps,
                 _ => Tab::Common,
             },
-            license_open: if DUMP_DIR.get().is_some() {
-                // 自证模式不要开机说明窗挡住页面
+            license_open: if DUMP_DIR.get().is_some() || SELFTEST_DIR.get().is_some() {
+                // 自证/自检模式都不要开机说明窗挡住页面
                 false
             } else {
                 std::env::var("DWT_NO_STARTUP_DIALOG").map(|v| v != "1").unwrap_or(true)
@@ -253,6 +327,8 @@ impl DrizzleApp {
             log_path: None,
             log_dropped: 0,
             log_follow: true,
+            log_metrics: (0.0, 0.0, 0.0, 0),
+            scan_info: String::new(),
             grid_manual: false,
             xdrz_manual: false,
             cfa_ref_manual: false,
@@ -288,6 +364,11 @@ impl DrizzleApp {
             exit_at: None,
             frames: 0,
             dump: DUMP_DIR.get().cloned().map(DumpPages::new),
+            selftest: SELFTEST_DIR.get().cloned().map(SelfTest::new),
+            shot_after: None,
+            force_log_offset: None,
+            scan_btn_rect: None,
+            selftest_scan_before: None,
         };
         app.log.push(LogLine { text: format!("DWT · Drizzle {}  |  原生 Rust GUI", license::VERSION), kind: LogKind::Ok });
         app.log.push(LogLine { text: "分区加权叠加 · Drizzle 几何重采样".into(), kind: LogKind::Dim });
@@ -438,6 +519,18 @@ impl DrizzleApp {
         if self.state == "运行中" {
             return;
         }
+        // 通道列表只在点「扫描通道」时才填。一次叠加结束后如果列表还是空的
+        // （从没扫过、或上次扫描失败），这里补扫一次，避免 `pick` 空着直接按
+        // 「全部通道」跑一遍。注意只在**空列表**时补扫：用户主动「全不选」
+        // 的语义是「不选 = 全部」，不能被这里改回全选。
+        if self.channels.is_empty() {
+            self.scan_channels();
+            if self.channels.is_empty() {
+                self.push("[err] 没有可用通道，先点「扫描通道」。", LogKind::Err);
+                self.state = "失败".into();
+                return;
+            }
+        }
         self.save_settings(true);
         let mut cfg = match self.params.job_config() {
             Ok(c) => c,
@@ -499,7 +592,13 @@ impl DrizzleApp {
         self.exit_at = None;
         // Python opens the monitor automatically.  Automation runs can turn
         // that off so the common-page log stays visible for screenshots.
-        self.monitor_open = std::env::var("DWT_GUI_MONITOR").map(|v| v != "0").unwrap_or(true);
+        // 自检模式强制关掉运行监控窗：它会盖住常用页中部（包括「扫描通道」按钮），
+        // 也挡住要截图的日志区。
+        self.monitor_open = if selftest_mode() {
+            false
+        } else {
+            std::env::var("DWT_GUI_MONITOR").map(|v| v != "0").unwrap_or(true)
+        };
         self.started_once = true;
 
         let cancel = self.cancel.as_ref().unwrap().clone();
@@ -638,8 +737,6 @@ impl DrizzleApp {
     }
 
     fn scan_channels(&mut self) {
-        self.channels.clear();
-        self.selected.clear();
         let root = PathBuf::from(self.params.photos.trim());
         if !root.is_dir() {
             self.push(format!("[err] 素材目录不存在：{}", root.display()), LogKind::Err);
@@ -648,6 +745,20 @@ impl DrizzleApp {
         let mut files = Vec::new();
         if let Err(e) = collect_xisf(&root, &mut files) {
             self.push(format!("[err] 扫描素材失败：{e}"), LogKind::Err);
+            return;
+        }
+        // 扫不到东西时**不要**把原来的通道列表清空：以前是先 clear 再扫，
+        // 一旦这次没扫到（目录被改错、缓存盘没挂上），通道复选框会突然变空，
+        // 看起来就像「点扫描通道没反应/反而坏了」。
+        if files.is_empty() {
+            self.push(
+                format!(
+                    "[err] 本次扫描没找到可用的 xisf（{}），保留上次的 {} 个通道",
+                    root.display(),
+                    self.channels.len()
+                ),
+                LogKind::Err,
+            );
             return;
         }
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
@@ -659,20 +770,31 @@ impl DrizzleApp {
         }
         self.channels = groups.into_iter().collect();
         self.channels.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.selected.clear();
         for (name, _) in &self.channels {
             self.selected.insert(name.clone());
         }
+        let n_frames: usize = self.channels.iter().map(|(_, n)| n).sum();
+        let n_ch: usize = self.channels.len();
         let scan_line = format!(
-            "[分组] 扫描到 {} 帧，{} 个通道：{}",
-            self.channels.iter().map(|(_, n)| n).sum::<usize>(),
-            self.channels.len(),
+            "[分组] 扫描到 {n_frames} 帧，{n_ch} 个通道：{}",
             self.channels
                 .iter()
                 .map(|(k, n)| format!("{k}({n})"))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        // 用户点名要的那一行：无论第几次扫都打，便于「跑完一次叠加后再扫」
+        // 在日志里留下可核对的痕迹（N 帧 / M 个通道）。
+        self.push(format!("[扫描] 重新扫描：发现 {n_frames} 帧 / {n_ch} 个通道"), LogKind::Ok);
         self.push(scan_line, LogKind::Ok);
+        // 刚扫完就强制跟随到底，否则新行落在视口外——那正是「点了没反应」的观感来源。
+        self.log_follow = true;
+        // 按钮旁边常显一行结果，不必去日志里找。
+        self.scan_info = format!(
+            "{n_frames} 帧 / {n_ch} 个通道 · {}",
+            chrono::Local::now().format("%H:%M:%S")
+        );
         self.autofill_from_scan(&root, &first_for);
     }
 
@@ -945,17 +1067,20 @@ impl DrizzleApp {
     }
 
     fn bottom_bar(&mut self, ctx: &egui::Context) {
+        // 高度不再写死：`exact_height(54.0)` + 单行 `horizontal` 在窄窗口下会把
+        // 右侧的「阶段 / 用时」整段裁掉（面板固定高、内容溢出就没了，既不能滚也
+        // 不折行）。改成两行、由内容决定高度：第一行动作按钮（可折行），第二行
+        // 进度 + 阶段 + 用时（阶段用 truncate + 悬停看全文）。
         egui::TopBottomPanel::bottom("bottom")
-            .exact_height(54.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::CARD)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .inner_margin(Margin::symmetric(16, 9)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
                 let running = self.state == "运行中";
-                ui.horizontal_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!running, theme::primary_button("开始叠加"))
                         .on_hover_text("扫描并按当前参数叠加")
@@ -995,7 +1120,9 @@ impl DrizzleApp {
                             LogKind::Dim,
                         );
                     }
-                    ui.add_space(8.0);
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     // 阶段加权：读帧/配准/权重+排异/累加/写出 成本差很大，
                     // 线性“第几帧”会让进度条长时间黏在低处。
                     let frac = if running {
@@ -1005,25 +1132,23 @@ impl DrizzleApp {
                     } else {
                         0.0
                     };
-                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                    let stage = self.progress.as_ref().map(|p| p.stage.clone()).unwrap_or_else(|| "—".into());
+                    let el = if let Some(t) = self.run_started {
+                        t.elapsed()
+                    } else {
+                        self.elapsed
+                    };
+                    let right = format!("阶段：{stage}　用时 {}", fmt_elapsed(el));
+                    // 先给右侧文字预留宽度，剩下的才是进度条。
+                    let bar_w = (ui.available_width() - 260.0).clamp(120.0, 360.0);
+                    ui.add(egui::ProgressBar::new(frac).desired_width(bar_w).show_percentage());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let stage = self
-                            .progress
-                            .as_ref()
-                            .map(|p| p.stage.as_str())
-                            .unwrap_or("—");
-                        let el = if let Some(t) = self.run_started {
-                            t.elapsed()
-                        } else {
-                            self.elapsed
-                        };
-                        ui.label(
-                            RichText::new(format!("用时 {}", fmt_elapsed(el)))
-                                .size(11.0)
-                                .color(theme::FG2),
-                        );
-                        ui.add_space(16.0);
-                        ui.label(RichText::new(format!("阶段：{stage}")).size(11.0).color(theme::FG2));
+                        ui.add(
+                            Label::new(RichText::new(&right).size(11.0).color(theme::FG2))
+                                .truncate()
+                                .selectable(false),
+                        )
+                        .on_hover_text(format!("{right}\n状态：{}", self.state));
                     });
                 });
             });
@@ -1104,9 +1229,11 @@ impl DrizzleApp {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("扫描通道").clicked() {
+                let scan_btn = ui.button("扫描通道");
+                if scan_btn.clicked() {
                     scan = true;
                 }
+                self.scan_btn_rect = Some(scan_btn.rect);
                 if ui.button("全选").clicked() {
                     select_all = true;
                 }
@@ -1120,6 +1247,14 @@ impl DrizzleApp {
                     open_out = true;
                 }
                 theme::hint(ui, "先扫描，再在下面选要叠的通道（不选 = 全部）");
+                if !self.scan_info.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("已扫描：{}", self.scan_info))
+                            .size(11.0)
+                            .color(theme::OK),
+                    );
+                }
             });
             ui.add_space(4.0);
             egui::Frame::new()
@@ -1318,23 +1453,53 @@ impl DrizzleApp {
                 });
             });
             ui.add_space(4.0);
+            // 定高视口：先自己占住 `LOG_VIEW_H` 的高度，再在这块矩形里画滚动区。
+            // 日志卡整张都在页面那个 `ScrollArea` 里，而 `ScrollArea::begin` 会把
+            // 子 ui 的 `content_max_size` 压成视口高度，`available_height()` 于是
+            // 只剩「页面剩余空间」——日志框会随窗口变矮被挤成几十像素，看起来就是
+            // 「内容被截断、滚轮和滚动条都翻不动」（滚动范围被算成 0）。
+            let view_h = LOG_VIEW_H;
+            let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), view_h));
+            ui.allocate_rect(rect, Sense::hover());
+            // egui 0.31 没有 `ScrollArea::wheel_scroll_multiplier`（滚轮是在
+            // `ScrollArea::end` 里直接读 `smooth_scroll_delta` 的），所以指针在
+            // 日志区上时先把 delta 放大，再交给滚动区消费。
+            if ui.rect_contains_pointer(rect) {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta.y *= LOG_WHEEL_MUL;
+                    i.raw_scroll_delta.y *= LOG_WHEEL_MUL;
+                });
+            }
+            let mut log_ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
             egui::Frame::new()
                 .fill(theme::LOG_BG)
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
+                .show(&mut log_ui, |ui| {
                     ui.set_width(ui.available_width());
                     // 滚动条加粗并显示轨道：20000 行历史一眼可见「能滚、能拖」。
                     ui.style_mut().spacing.scroll.bar_width = 14.0;
                     ui.style_mut().spacing.scroll.floating = false;
-                    // 定高虚拟化滚动：20000 行也只渲染视口内的那几十行，
-                    // 滚动条常显（AlwaysVisible），滚轮与拖动条都能翻全量历史。
-                    let out = egui::ScrollArea::vertical()
-                        .max_height(200.0)
-                        .min_scrolled_height(200.0)
+                    // 定高虚拟化滚动：20000 行也只渲染视口内的那几十行。
+                    // `max_height` 与 `min_scrolled_height` 都钉在同一个高度，
+                    // 于是视口高度既不受父容器剩余空间影响、也不会塌成 0。
+                    let box_h = (view_h - 16.0).max(LOG_ROW_H * 4.0);
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("log_scroll")
+                        .max_height(box_h)
+                        .min_scrolled_height(box_h)
                         .auto_shrink([false, false])
-                        .stick_to_bottom(self.log_follow)
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        // 强制定位时不粘底，否则 `stick_to_end` 会在 paint 阶段把
+                        // offset 又拉回底部，「滚到顶」就永远量成底部。
+                        .stick_to_bottom(self.log_follow && self.force_log_offset.is_none())
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                    // 自检专用：把滚动区强制定位（`1e9` = 到底），用来量
+                    // 「滚动范围是不是真的存在、能不能到达两端」。
+                    if let Some(y) = self.force_log_offset {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let out = sa
                         .show_rows(ui, LOG_ROW_H, self.log.len(), |ui, range| {
                             for i in range {
                                 let line = &self.log[i];
@@ -1350,12 +1515,22 @@ impl DrizzleApp {
                             }
                         });
                     // 用户往上滚（离开底部超过 4px）就暂停跟随；拖回底部自动恢复。
-                    let gap = (out.content_size.y - out.inner_rect.height() - out.state.offset.y).max(0.0);
-                    if gap > 4.0 {
+                    // 判据必须是「offset 真的往回走」：内容变长也会让 gap 变大，
+                    // 老代码据此关掉跟随，于是叠加跑到一半日志就自己停止跟随，
+                    // 最后几行（含 `[扫描]`）永远落在视口外——「点了没反应」的观感
+                    // 有一半来自这里。
+                    let content = out.content_size.y;
+                    let inner_h = out.inner_rect.height();
+                    let offset = out.state.offset.y;
+                    let max_off = (content - inner_h).max(0.0);
+                    let prev_offset = self.log_metrics.0;
+                    let gap = (max_off - offset).max(0.0);
+                    if prev_offset > 0.5 && offset < prev_offset - 0.5 {
                         self.log_follow = false;
-                    } else if !self.log_follow && gap <= 4.0 && out.content_size.y > out.inner_rect.height() {
+                    } else if !self.log_follow && gap <= 4.0 && max_off > 0.0 {
                         self.log_follow = true;
                     }
+                    self.log_metrics = (offset, max_off, inner_h, self.log.len());
                 });
             if let Some(p) = &self.log_path {
                 theme::hint(ui, &format!("日志文件：{}", p.display()));
@@ -1622,6 +1797,13 @@ impl DrizzleApp {
             map_panel(&mut cols[0], "R 场（锐度/权重）", self.tex_r.as_ref(), self.map_r.as_ref());
             map_panel(&mut cols[1], "N_eff（有效帧数）", self.tex_neff.as_ref(), self.map_neff.as_ref());
         });
+        // 一行口径说明：N_eff 的定义不是「总帧数」，而是加权后的有效样本数。
+        // 不加这句，用户看到 390 帧素材却只有 ~330 的 N_eff 会以为算错了。
+        theme::hint(
+            ui,
+            "N_eff = (Σw)² / Σw²（每帧权重 w 的加权有效帧数）：权重越集中越低，结构区因为帧间锐度/权重差异会明显低于总帧数；\
+             亮度 A=0 且不限单帧份额（max-share=0）时 N_eff ≈ 该像素被覆盖的帧数（≈ 总帧数）。",
+        );
     }
 
     fn save_map_png(&mut self) {
@@ -1731,11 +1913,17 @@ impl DrizzleApp {
         if self.monitor_open {
             let mut open = self.monitor_open;
             let mut stop = false;
+            // 位置很关键：2.7.141-D 里这个窗口按「居中」摊在窗口正中，正好压在
+            // 常用页的「素材与输出」卡片上（扫描通道/全选/全不选/打开输出目录 那一行），
+            // 命令跑完后它也不关——用户再点「扫描通道」时点击落在窗口上，界面上
+            // 一点反应都没有，看起来非重开软件不可（见 H:/Temp/issue2-before）。
+            // 现在固定从右下角起（在底部状态栏上方），不再遮住那排按钮。
             egui::Window::new("运行监控")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(620.0)
-                .default_height(480.0)
+                .default_pos(egui::Align2::RIGHT_BOTTOM.pos_in_rect(&ctx.screen_rect()) - egui::vec2(576.0, 420.0))
+                .default_width(560.0)
+                .default_height(400.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("状态：{}", self.state)).strong().color(theme::state_color(&self.state)));
@@ -1849,6 +2037,242 @@ impl DrizzleApp {
     }
 }
 
+/// `DWT_SELFTEST` 自检状态机：不靠人点，自己把三个问题各走一遍（见 [`SelfTest`]）。
+///
+/// 为什么需要它：问题 2（「跑完一次叠加后点扫描通道没反应」）和问题 1（「日志
+/// 滚不到底」）都只在**真实交互序列**里出现，`--dump-pages` 只截静态页，量不出
+/// 状态机是否复位、也量不出滚动范围。这里直接驱动 `start_run` / `scan_channels`
+/// 并读 `ScrollArea` 的 `offset / max_offset`，把数字写进报告。
+fn selftest_tick(app: &mut DrizzleApp, ctx: &egui::Context) {
+    // 先把上一帧请求的截图落盘（`Event::Screenshot` 是异步回来的）。
+    if let Some(path) = app.shot_after.clone() {
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let (w, h) = (img.width() as u32, img.height() as u32);
+            let ok = image::save_buffer(&path, img.as_raw(), w, h, image::ColorType::Rgba8).is_ok();
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(s) = app.selftest.as_mut() {
+                s.lines.push(format!("截图 {name} {w}x{h} wrote={ok}"));
+                s.shots.push(name);
+            }
+            app.shot_after = None;
+        }
+    }
+
+    let (step, wait) = match &app.selftest {
+        Some(s) => (s.step, s.wait),
+        None => return,
+    };
+    if wait > 0 {
+        if let Some(s) = app.selftest.as_mut() {
+            s.wait = wait - 1;
+        }
+        ctx.request_repaint();
+        return;
+    }
+
+    match step {
+        // 0：注入 600 行日志（远大于视口能显示的 15 行），并要求跟随到底。
+        0 => {
+            app.log.clear();
+            app.log_dropped = 0;
+            for i in 0..SELFTEST_LINES {
+                app.log.push(LogLine {
+                    text: format!("[自检] 第 {i:03} 行：0123456789 abcdefghijklmnopqrstuvwxyz 用于验证滚动"),
+                    kind: LogKind::Normal,
+                });
+            }
+            app.log_follow = true;
+            app.push("[自检] 已注入 600 行日志。", LogKind::Ok);
+            app.ns_step(1, 4);
+        }
+        // 1：跟随态基线（offset 应贴在底部）。
+        1 => {
+            let (off, max, h, n) = app.log_metrics;
+            app.ns_push(format!(
+                "日志跟随态：行 {n}，视口高 {h:.1}，max_offset {max:.1}，offset {off:.1}（贴底={}）",
+                (max - off).abs() <= 4.0
+            ));
+            app.ns_step(2, 1);
+        }
+        // 2：窗口加高到 1400（940 高时日志卡在折叠线以下，截不到）+ 强制滚到顶。
+        2 => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 1400.0)));
+            app.force_log_offset = Some(0.0);
+            app.ns_step(3, 4);
+        }
+        // 3：量顶部 offset（此时 force 仍为 0，画面就停在顶部）。
+        3 => {
+            let (off, max, h, n) = app.log_metrics;
+            app.ns_push(format!(
+                "滚到顶：行 {n}，视口高 {h:.1}，max_offset {max:.1}，offset {off:.1}（可滚动={}，到顶={}）",
+                max > 1.0,
+                off <= 4.0
+            ));
+            app.ns_step(4, 1);
+        }
+        // 4：截图（这一帧不改任何状态，拍到的就是顶部）。
+        4 => {
+            app.selftest_shot(ctx, "selftest_01_log_top.png");
+            app.ns_step(5, 3);
+        }
+        // 5：强制滚到底（先给一个超大的 offset，由 ScrollArea 自己夹到 max）。
+        5 => {
+            app.force_log_offset = Some(1e9);
+            app.ns_step(6, 2);
+        }
+        // 6：量到底后的 max_offset，再把它精确写回去（`1e9` 那一帧的行区间会算到
+        // 内容之外，什么都不画，所以截图必须用夹过之后的确切值）。
+        6 => {
+            let (off, max, h, n) = app.log_metrics;
+            let bottom = (max - off).abs() <= 4.0;
+            app.ns_push(format!(
+                "滚到底：行 {n}，视口高 {h:.1}，max_offset {max:.1}，offset {off:.1}（到底={bottom}）"
+            ));
+            app.force_log_offset = Some(max);
+            app.ns_step(7, 2);
+        }
+        // 7：截底部。
+        7 => {
+            app.selftest_shot(ctx, "selftest_02_log_bottom.png");
+            app.ns_step(8, 3);
+        }
+        // 8：恢复窗口尺寸与跟随，开跑一次小叠加（输出改到自检目录，绝不碰用户产物）。
+        8 => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 940.0)));
+            app.force_log_offset = None;
+            app.log_follow = true;
+            let dir = app.selftest.as_ref().map(|s| s.dir.clone()).unwrap();
+            app.params.out = dir.join("out").to_string_lossy().to_string();
+            app.params.tag = "selftest".into();
+            // 8 帧：参考域终校要求「有效 FWHM 帧 ≥ 4」，3 帧会被判失败。
+            // `DWT_SELFTEST_LIMIT=0` ⇒ 全栈（问题 3 的量化验证就跑这个）。
+            app.params.limit = std::env::var("DWT_SELFTEST_LIMIT").unwrap_or_else(|_| "8".into());
+            // 先扫一次，再把选中收敛到 O 通道（否则按名字排序会落到 B 通道，
+            // 触发「输出网格来自 O 通道、本次叠加 B」的通道串用警告）。
+            app.scan_channels();
+            app.selected.clear();
+            app.selected.insert("O".to_string());
+            app.push("[自检] 开始小叠加（输出 = 自检目录/out）。", LogKind::Ok);
+            app.start_run(ctx);
+            app.ns_step(9, 2);
+        }
+        // 9：等叠加结束（状态机必须回到「完成 / 失败 / 已停止」）。
+        9 => {
+            if app.state == "运行中" {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                return;
+            }
+            let st = app.state.clone();
+            app.ns_push(format!(
+                "叠加结束：状态「{st}」；rx={}，cancel={}（都应为 false）",
+                app.rx.is_some(),
+                app.cancel.is_some()
+            ));
+            app.ns_step(10, 2);
+        }
+        // 10：紧接着连扫两次通道 —— 这就是用户报的「再点扫描通道没反应」。
+        10 => {
+            let before = (app.channels.len(), app.selected.len());
+            app.selftest_scan_before = Some(before);
+            app.push("[自检] 第 1 次扫描通道（叠加刚结束，不重启）。", LogKind::Ok);
+            app.scan_channels();
+            let first = (app.channels.len(), app.selected.len());
+            app.ns_push(format!("扫描 #1：扫描前 {:?} → 通道 {} / 选中 {}", before, first.0, first.1));
+            app.ns_step(11, 1);
+        }
+        // 11：再扫一次，证明不是「只能扫一次」。
+        11 => {
+            app.push("[自检] 第 2 次扫描通道（再次点同一按钮）。", LogKind::Ok);
+            app.scan_channels();
+            let second = (app.channels.len(), app.selected.len());
+            let n_scan = app
+                .log
+                .iter()
+                .filter(|l| l.text.starts_with("[扫描] 重新扫描："))
+                .count();
+            let (off, max, _, _) = app.log_metrics;
+            app.ns_push(format!("扫描 #2：通道 {} / 选中 {}", second.0, second.1));
+            app.ns_push(format!("日志里「[扫描] 重新扫描：」共 {n_scan} 行（应为 2）"));
+            app.ns_push(format!("扫描徽标：{}", app.scan_info));
+            app.ns_push(format!("扫描后日志：行 {}，max_offset {max:.1}，offset {off:.1}", app.log.len()));
+            app.ns_step(12, 2);
+        }
+        // 12：截一张扫描后的常用页。
+        12 => {
+            app.selftest_shot(ctx, "selftest_03_after_scan.png");
+            app.ns_step(13, 3);
+        }
+        // 13：模拟「刚跑完一次叠加」的界面状态：运行监控窗自己弹开（start_run
+        // 里 `monitor_open = true`）。用它来说明为什么用户会觉得「点扫描通道没反应」。
+        13 => {
+            app.monitor_open = true;
+            app.ns_step(14, 5);
+        }
+        // 14：量「扫描通道」按钮的中心点被哪一层接住。`Order::Background` 才是
+        // 常用页本身，其它层（窗口）在它上面 ⇒ 真实点击落到窗口上，扫描不触发。
+        14 => {
+            let msg = match app.scan_btn_rect {
+                Some(r) => {
+                    let c = r.center();
+                    let layer = ctx.layer_id_at(c);
+                    let dbg = format!("{layer:?}");
+                    format!(
+                        "监控窗开着：按钮中心 ({:.0},{:.0}) 顶层 = {dbg} → 点得到={}",
+                        c.x,
+                        c.y,
+                        dbg.contains("Background")
+                    )
+                }
+                None => "监控窗开着：没记录到按钮矩形".to_string(),
+            };
+            app.ns_push(msg);
+            app.ns_step(15, 1);
+        }
+        // 15：拍一张「监控窗开着」的画面，证明它已经挪到右下角、不压按钮。
+        15 => {
+            app.selftest_shot(ctx, "selftest_04_monitor_open.png");
+            app.ns_step(16, 2);
+        }
+        // 16：关掉监控窗。
+        16 => {
+            app.monitor_open = false;
+            app.ns_step(17, 5);
+        }
+        // 17：同样的量法，这次点得到。
+        17 => {
+            let msg = match app.scan_btn_rect {
+                Some(r) => {
+                    let c = r.center();
+                    let dbg = format!("{:?}", ctx.layer_id_at(c));
+                    format!(
+                        "监控窗关着：按钮中心 ({:.0},{:.0}) 顶层 = {dbg} → 点得到={}",
+                        c.x,
+                        c.y,
+                        dbg.contains("Background")
+                    )
+                }
+                None => "监控窗关着：没记录到按钮矩形".to_string(),
+            };
+            app.ns_push(msg);
+            app.ns_step(18, 2);
+        }
+        // 18：写报告并退出。
+        _ => {
+            if let Some(s) = app.selftest.as_ref() {
+                let p = s.write_report();
+                eprintln!("self-test report: {}", p.display());
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 fn dump_write_report(d: &DumpPages) {
     let mut s = String::from("DWT · Drizzle 自证截图\n");
     for (name, [w, h], bytes) in &d.written {
@@ -1858,12 +2282,48 @@ fn dump_write_report(d: &DumpPages) {
     let _ = std::fs::write(d.dir.join("_dump_report.txt"), s);
 }
 
+/// 自检需要的最小记账接口（只给 `selftest_tick` 用）。
+impl DrizzleApp {
+    /// 推进自检步骤并设置等待帧数。
+    fn ns_step(&mut self, step: u8, wait: u32) {
+        if let Some(s) = self.selftest.as_mut() {
+            s.step = step;
+            s.wait = wait;
+        }
+    }
+
+    /// 往自检报告里追加一行（同时回显到日志，便于人肉看）。
+    fn ns_push(&mut self, msg: String) {
+        if let Some(s) = self.selftest.as_mut() {
+            s.lines.push(msg.clone());
+        }
+        self.push(format!("[自检] {msg}"), LogKind::Dim);
+    }
+
+    /// 请求一帧截图，下一帧收到 `Event::Screenshot` 后写到自检目录。
+    fn selftest_shot(&mut self, ctx: &egui::Context, name: &str) {
+        let dir = match &self.selftest {
+            Some(s) => s.dir.clone(),
+            None => return,
+        };
+        self.shot_after = Some(dir.join(name));
+        if let Some(s) = self.selftest.as_mut() {
+            s.lines.push(format!("请求截图 {name}"));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+    }
+}
+
 impl eframe::App for DrizzleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
         if self.dump.is_some() {
             // 自证模式：自己切页、自己截图，不走人的点击
             self.dump_tick(ctx);
+        }
+        if self.selftest.is_some() {
+            // 自检模式：自己扫通道、跑叠加、量滚动范围（见 `selftest_tick`）
+            selftest_tick(self, ctx);
         }
         self.poll_job(ctx);
         if self.state == "运行中" {

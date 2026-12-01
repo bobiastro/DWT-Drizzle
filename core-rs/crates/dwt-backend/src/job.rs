@@ -1976,10 +1976,12 @@ let plan = if cfg.drizzle || !cfg.aligned {
 
 
     let mut acc = Acc::new(plan);
-    // 只需要 `Σw²`（`N_eff = den²/Σw²`），所以只留一张平面：原来整份
-    // `Acc` 的 num/den/cov 三张（每张 97 MB）里两张从来没被读过，留着纯粹
-    // 是峰值和带宽上的浪费。现在和 `acc` 在同一次散点里累加（见
-    // `drizzle_add_many_sq`），数值与分开两遍完全相同。
+    // `N_eff = (Σw)²/Σw²`，两个矩都按**帧**累加（每个输出像素每帧计一次，
+    // 与 droplet 面积无关）。原来只留 `Σw²` 一张平面、且按 droplet 访问次数累加
+    // 并乘面积 `a`，等于算成 `(Σ√a·w)²/Σa·w²`：s=2/pixfrac=0.8 时 392 帧的
+    // 等权素材显示成 ~190 帧（见 `drizzle_add_many_sq`）。现在两张平面
+    // （各 97 MB @5516×4408）都留，和 `acc` 在同一次散点里累加。
+    let mut sw_num = vec![0.0f32; acc.num.len()];
     let mut sq_num = vec![0.0f32; acc.num.len()];
     let pixfrac = if cfg.drizzle { cfg.drizzle_pix.clamp(0.3, 1.0) } else { 1.0 };
     // 单色（已校准）路径的液滴边长 = pixfrac，与 Python 一致（CLI 的 `dmul = 1`）。
@@ -2243,7 +2245,7 @@ let plan = if cfg.drizzle || !cfg.aligned {
                     }
                 })
                 .collect();
-            drizzle::drizzle_add_many_sq(&mut acc, &mut sq_num, &places, pf_drop);
+            drizzle::drizzle_add_many_sq(&mut acc, &mut sw_num, &mut sq_num, &places, pf_drop);
             progress(JobProgress {
                 stage: "叠加".into(),
                 current: selected.len() * 5 + i1,
@@ -2410,12 +2412,12 @@ let plan = if cfg.drizzle || !cfg.aligned {
         }
     }
 
-    // Effective sample count.  For the drizzle path den=Σw and the auxiliary
-    // accumulator num=Σw², so N_eff = den² / Σw².
+    // Effective sample count: `N_eff = (Σw)² / Σw²`, both moments accumulated
+    // once per (frame, output pixel) — so equal weights give exactly `cov`.
     let mut neff = vec![0.0f32; out_img.d.len()];
     if cfg.drizzle || !cfg.aligned {
         for p in 0..neff.len() {
-            let w = acc.den[p];
+            let w = sw_num[p];
             let w2 = sq_num[p];
             neff[p] = if w2 > 1e-12 { w * w / w2 } else { 0.0 };
         }
@@ -2476,6 +2478,27 @@ let plan = if cfg.drizzle || !cfg.aligned {
 
     // ---- product header: frame keywords + PWS properties ------------------
     let neff_ok: Vec<f32> = neff.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    // 一行把 N_eff / 覆盖数摆在同一行：N_eff 的定义是 `(Σw)²/Σw²`，权重全等时
+    // 它必然等于覆盖帧数，所以这两列一并打印就能一眼看出「是权重集中还是算错」。
+    if !neff_ok.is_empty() {
+        let step = (neff_ok.len() / 200_000).max(1);
+        let mut samp: Vec<f32> = neff_ok.iter().step_by(step).copied().collect();
+        samp.sort_by(f32::total_cmp);
+        let q = |f: f64| samp[((samp.len() - 1) as f64 * f) as usize];
+        let mut csamp: Vec<f32> = cov.iter().copied().filter(|v| *v > 0.0).step_by(step).collect();
+        csamp.sort_by(f32::total_cmp);
+        let cq = |f: f64| if csamp.is_empty() { 0.0 } else { csamp[((csamp.len() - 1) as f64 * f) as usize] };
+        log(&format!(
+            "[N_eff] (Σw)²/Σw² → p10 {:.1} / p50 {:.1} / p90 {:.1} / max {:.1}；覆盖帧数 p50 {:.0} / max {:.0}（{} 帧）",
+            q(0.10),
+            q(0.50),
+            q(0.90),
+            samp[samp.len() - 1],
+            cq(0.50),
+            csamp.last().copied().unwrap_or(0.0),
+            nf,
+        ));
+    }
     let fwhm_out = {
         // `stars` live in input-frame coordinates; the product is on the canvas
         // grid (plan.s ×), so detect the probes in the product itself — that is

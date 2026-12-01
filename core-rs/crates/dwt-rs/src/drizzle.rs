@@ -427,10 +427,12 @@ pub struct FramePlace<'a> {
     pub w: &'a [f32],
     /// 覆盖值的来源平面：`None` 表示用 `img.d`，`Some(s)` 表示用 `s`（与 `w` 同长）。
     ///
-    /// 用途是 `Σw²` 辅助累加器：它的「像」就是权重平面本身，权重也是那张平面，
+    /// 用途原本是 `Σw²` 辅助累加器：它的「像」就是权重平面本身，权重也是那张平面，
     /// 于是 `num += w²a`、`den += w a`。没有这个字段就得为每帧再造一份
     /// `Img::from_vec(cw, ch, wts[i].d.clone())`（393 帧 × 24 MB ≈ 9.5 GB 的
     /// 逐帧拷贝，实测是叠加段里最纯的浪费），而且那份拷贝让逐帧循环没法整栈并行。
+    /// 现在 `Σw²` 由 `drizzle_add_many_sq` 在同一趟散点里按帧累加（不再需要第二趟），
+    /// 所以现有调用点都传 `None`；字段保留给「值平面另有所指」的场合。
     pub vsrc: Option<&'a [f32]>,
     /// CFA sampling: `(mask, oy parity, ox parity)`.
     pub cfa: Option<(&'a [[bool; 2]; 2], usize, usize)>,
@@ -479,7 +481,7 @@ fn scatter(
         None,
         cfa,
         &mut [],
-        None,
+        &mut [],
     );
 }
 
@@ -533,7 +535,7 @@ pub fn drizzle_add_many(acc: &mut Acc, frames: &[FramePlace<'_>], pixfrac: f32) 
                     f.vsrc,
                     f.cfa,
                     &mut [],
-                    None,
+                    &mut [],
                 );
             }
         });
@@ -557,8 +559,8 @@ fn scatter_band(
     wmap: &[f32],
     vsrc: Option<&[f32]>,
     cfa: Option<(&[[bool; 2]; 2], usize, usize)>,
+    sw: &mut [f32],
     sq: &mut [f32],
-    sqsrc: Option<&[f32]>,
 ) {
     let ow = plan.w as i64;
     let (fp, ct, st, k) = (d.fp, d.ct, d.st, d.k);
@@ -632,15 +634,15 @@ fn scatter_band(
                     if seen[q] != epoch {
                         seen[q] = epoch;
                         cov[q] += 1.0;
-                    }
-                    // 第二套累加器（`Σw²`，None_eff 用）：同一次遍历里顺手加进去，
-                    // 逐元素顺序与单独再跑一趟完全相同（帧序、像素序、带宽都一样）。
-                    if !sq.is_empty() {
-                        let wt2 = match sqsrc {
-                            Some(s) => s[y * fw + x] * wt,
-                            None => wt * wt,
-                        };
-                        sq[q] += wt2 * a;
+                        // 每帧每像素只计一次的权重矩（和 `cov` 同门控）：Σwt 与
+                        // Σwt²，**不乘 droplet 面积 a**。`a` 随亚像素相位变化、
+                        // 2-D 平均是 pixfrac²，乘上去会悄悄把有效样本数变成
+                        // `(Σ√a·w)² / Σa·w²`，而不是 `(Σw)² / Σw²` —— 392 帧
+                        // 等权素材因此算出 N_eff≈190（见 drizzle_add_many_sq）。
+                        if !sw.is_empty() {
+                            sw[q] += wt;
+                            sq[q] += wt * wt;
+                        }
                     }
                 }
             }
@@ -648,13 +650,20 @@ fn scatter_band(
     }
 }
 
-/// 一趟 scatter 同时写两套累加器：`acc`（Σw·v / Σw / 覆盖数）与 `sqnum`
-/// （Σw²，给 `N_eff = den²/Σw²` 用）。原来调用方每批要跑两遍
-/// `drizzle_add_many`（第二遍把权重平面当成源图、`vsrc` 也指向它，等价于
-/// 只取 Σw²），两遍的带宽划分与遍历顺序完全相同，所以把 `sq[q] += …` 塞进
-/// 同一个内层循环，两套结果的每一位都与分开跑时相同，却省掉一整趟散点扫描。
+/// 一趟 scatter 同时写两套累加器：`acc`（Σw·v / Σw / 覆盖数）与
+/// `sw`/`sq`（Σw、Σw²，给 `N_eff = (Σw)²/Σw²` 用）。原来调用方每批要跑两遍
+/// `drizzle_add_many`（第二遍把权重平面当成源图、`vsrc` 也指向它），两遍的
+/// 带宽划分与遍历顺序完全相同，所以把两个矩塞进同一个内层循环是逐位等价的，
+/// 却省掉一整趟散点扫描。
+///
+/// 矩按 **帧** 计：每个 (帧, 输出像素) 恰好贡献一次 `wt`，与 droplet 面积无关，
+/// 所以权重全等时 `N_eff` 恒等于覆盖帧数 `cov`。这里曾经写成
+/// `sq += wt²·a`（每个 droplet 访问都加一次、再乘面积），于是 `N_eff` 变成
+/// `(Σ√a·w)²/Σa·w²`：s=2、pixfrac=0.8 时 `a` 均值 0.64、且一帧约被 2.56 个
+/// 输入像素覆盖，392 帧的等权素材被算成 ~190 帧。
 pub fn drizzle_add_many_sq(
     acc: &mut Acc,
+    sw: &mut [f32],
     sqnum: &mut [f32],
     frames: &[FramePlace<'_>],
     pixfrac: f32,
@@ -672,9 +681,10 @@ pub fn drizzle_add_many_sq(
     num.par_chunks_mut(bh * ow)
         .zip(den.par_chunks_mut(bh * ow))
         .zip(cov.par_chunks_mut(bh * ow))
+        .zip(sw.par_chunks_mut(bh * ow))
         .zip(sqnum.par_chunks_mut(bh * ow))
         .enumerate()
-        .for_each(|(b, (((num, den), cov), sq))| {
+        .for_each(|(b, ((((num, den), cov), sw), sq))| {
             let r0 = b * bh;
             let r1 = (r0 + bh).min(oh);
             let mut seen = vec![0u32; num.len()];
@@ -695,8 +705,8 @@ pub fn drizzle_add_many_sq(
                     f.w,
                     f.vsrc,
                     f.cfa,
+                    sw,
                     sq,
-                    None,
                 );
             }
         });
@@ -845,6 +855,63 @@ mod tests {
             }
         }
         (n, sw, den)
+    }
+
+    /// 等权、全覆盖时 `N_eff` 必须恰好等于覆盖帧数。旧实现（`sq += wt²·a`）
+    /// 在 s=2、pixfrac=0.8 下把 6 帧算成 ~3.8 帧 —— 与现场「392 帧显示 190」
+    /// 完全同一个机制，所以这条断言就是那个回归的守门人。
+    #[test]
+    fn equal_weights_neff_equals_coverage() {
+        let n = 6usize;
+        let (fw, fh) = (16usize, 16usize);
+        let plan = Plan { s: 2.0, ox: 8.0, oy: 8.0, w: 64, h: 64 };
+        let imgs: Vec<Img> = (0..n)
+            .map(|_| {
+                let mut i = Img::new(fw, fh);
+                i.d.fill(1.0);
+                i
+            })
+            .collect();
+        let wmaps: Vec<Vec<f32>> = (0..n).map(|_| vec![1.0f32; fw * fh]).collect();
+        let shifts = [(0.0f32, 0.0f32), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5), (0.25, 0.125), (0.75, 0.375)];
+        let places: Vec<FramePlace<'_>> = (0..n)
+            .map(|i| FramePlace {
+                img: &imgs[i],
+                ux: shifts[i].0,
+                uy: shifts[i].1,
+                theta: 0.0,
+                k: 1.0,
+                w: &wmaps[i],
+                vsrc: None,
+                cfa: None,
+            })
+            .collect();
+        let mut sw = vec![0.0f32; plan.w * plan.h];
+        let mut sq = vec![0.0f32; plan.w * plan.h];
+        for pf in [1.0f32, 0.8, 0.5] {
+            sw.fill(0.0);
+            sq.fill(0.0);
+            let mut acc = Acc::new(plan);
+            drizzle_add_many_sq(&mut acc, &mut sw, &mut sq, &places, pf);
+            let mut full = 0usize;
+            for p in 0..sw.len() {
+                let neff = if sq[p] > 1e-12 { sw[p] * sw[p] / sq[p] } else { 0.0 };
+                let cov = acc.cov[p];
+                assert!(
+                    (neff - cov).abs() <= 1e-4,
+                    "pixfrac {pf}: pixel {p} neff={neff} but cov={cov}"
+                );
+                if (cov as usize) >= n {
+                    full += 1;
+                }
+            }
+            // 逐像素不变式：等权时 N_eff 恰等于覆盖帧数（对任何 pixfrac 都成立）。
+            // pixfrac < 1 时相邻 droplet 之间会漏掉一些输出像素，那些像素的 `cov`
+            // 也小，所以只在 pixfrac = 1 的整铺情形下要求「有一大片全帧覆盖」。
+            if pf >= 1.0 {
+                assert!(full > 10, "pixfrac {pf}: only {full} fully covered pixels");
+            }
+        }
     }
 
     #[test]

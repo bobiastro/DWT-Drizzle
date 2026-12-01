@@ -34,6 +34,16 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     }
+    // 自检模式：`DWT_SELFTEST=<目录> dwt-drizzle.exe`
+    //
+    // 不靠人点，自己灌 600 行日志量「滚不滚得到底」、跑一次 3 帧叠加后连扫两次
+    // 通道证明状态机复位，结果写 `<目录>/_selftest_report.txt`。窗口按普通运行
+    // 尺寸（1180×940）开，因为用户报的正是这个尺寸下不好用。
+    if let Ok(dir) = std::env::var("DWT_SELFTEST") {
+        if !dir.trim().is_empty() {
+            app::set_selftest_dir(std::path::PathBuf::from(dir));
+        }
+    }
     let title = format!("DWT · Drizzle {}", license::VERSION);
     // 自证模式把窗口加高：常用页现在有 5 张卡片，940pt 会把 Drizzle 压到
     // 折叠线以下，截图就「看不见」它了。普通运行仍是 1180×940。
