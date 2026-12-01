@@ -28,6 +28,8 @@ fn main() {
             "out" => cfg.out = s(val),
             "tag" => cfg.tag = s(val),
             "pick" => cfg.pick = s(val),
+            "frame" => cfg.frame = s(val),
+            "frames_dir" => cfg.frames_dir = s(val),
             "xdrz" => cfg.xdrz = s(val),
             "cache_dir" => cfg.cache_dir = s(val),
             "center" => cfg.center = s(val),

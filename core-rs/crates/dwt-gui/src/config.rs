@@ -178,6 +178,36 @@ pub fn looks_like_path(s: &str) -> bool {
         || t.ends_with(".fits")
 }
 
+/// 从参考产品路径里认出「这层网格是哪个通道的」。
+///
+/// 只认 WBPP / 本程序自己写进文件名的 `FILTER-<通道>` 标记（大小写都行），
+/// 因为那是唯一稳定的约定；认不出来就返回 `None`，调用方据此**不**告警——
+/// 宁可漏报也不要对着 `masterLight.xisf` 这种没通道名的文件瞎猜。
+///
+/// 例：`masterLight_BIN-1_2758x2204_EXPOSURE-1200.00s_FILTER-O_mono_drizzle_2x.xisf` → `Some("O")`
+pub fn channel_of(path: &str) -> Option<String> {
+    let t = path.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 只看文件名，避免目录名里恰好带 FILTER-。
+    let name = t.rsplit(['/', '\\']).next().unwrap_or(t);
+    let up = name.to_ascii_uppercase();
+    let rest = match up.find("FILTER-").or_else(|| up.find("FILTER_")) {
+        Some(i) => &up[i + 7..],
+        None => return None,
+    };
+    let tok: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
 /// 解析 `5516×4408` / `5516x4408` / `5516X4408` / `5516*4408` → `(5516, 4408)`。
 pub fn parse_grid(s: &str) -> Option<(usize, usize)> {
     let t = s.trim();

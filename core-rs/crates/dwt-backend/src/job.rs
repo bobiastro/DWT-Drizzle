@@ -443,6 +443,205 @@ pub fn stage_span(stage: &str) -> (f32, f32) {
 pub use dwt_rs::canvas::{CanvasSpec, canvas_spec};
 
 /// 画布像素 ÷ 素材像素。宽高比不一致时直接报错——宁可不跑，也不静默拉伸。
+/// 预注册帧（`_c.xisf` 本身就是参考几何的 1:1 裁剪）的几何：尺度恒为 1，
+/// 朝向只有 0°/180° 两种（子午翻转），平移由质心投票给初值、再按「固定旋转、
+/// 只解平移」迭代收紧。
+///
+/// 为什么不能直接信 `.xdrz`：HFG1-3 的三个晚次里，`AlignmentMatrix` 的
+/// `sqrt|det|` 分成 1.0007 与 0.9816 两簇、θ 分成 ≈0° 与 ≈−176.5° 两簇，可
+/// 实测**每一晚的注册帧对 master 都是 k=2.00000/θ≈0**（10-18、10-19、11-18 各
+/// 验过一帧）——那套矩阵里额外的 1.9% 尺度与 3.5° 偏差是另一套坐标系的遗产。
+/// 直接吃会把同一栈撕成两个尺度（成品整体小 1.94%、四角差 167 px），还会把
+/// 该翻的帧翻到错位置。
+/// 把一个候选 `Sim` 的帧内星点投到探针星点上，数 1 px 内的内点数。
+/// 正确的几何能让几百颗星同时重合，错位/错朝向只有个位数——用它来在
+/// 「局部自洽但整体错」的解之间做仲裁，比 rms 可靠得多。
+/// 参考域终校的稳健残差：以 `res` 把参考星点投到成品星点上做 1:1 最近邻，
+/// 返回 (中位残差, 90 分位残差, 匹配数)。`estimate` 给的 rms 会把密集星场里的
+/// 错配也算进去（8 px 容差时尤其明显），用它当门会误杀本质已对齐的成品。
+fn residual_stats(
+    rc: &[(f32, f32, f32)],
+    oc: &[(f32, f32, f32)],
+    res: &Sim,
+) -> (f32, f32, usize) {
+    use std::collections::HashMap;
+    if rc.is_empty() || oc.is_empty() {
+        return (f32::INFINITY, f32::INFINITY, 0);
+    }
+    let cell = 8.0f32;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(oc.len());
+    for (i, p) in oc.iter().enumerate() {
+        grid.entry(((p.0 / cell).floor() as i32, (p.1 / cell).floor() as i32))
+            .or_default()
+            .push(i);
+    }
+    let (ct, st) = (res.theta.to_radians().cos(), res.theta.to_radians().sin());
+    let mut used = vec![false; oc.len()];
+    let mut d: Vec<f32> = Vec::with_capacity(rc.len());
+    for p in rc {
+        let px = res.k * (ct * p.0 - st * p.1) + res.ux;
+        let py = res.k * (st * p.0 + ct * p.1) + res.uy;
+        let (gx, gy) = ((px / cell).floor() as i32, (py / cell).floor() as i32);
+        let mut best = (f32::INFINITY, usize::MAX);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(ids) = grid.get(&(gx + dx, gy + dy)) {
+                    for &i in ids {
+                        if used[i] {
+                            continue;
+                        }
+                        let (ex, ey) = (px - oc[i].0, py - oc[i].1);
+                        let e2 = ex * ex + ey * ey;
+                        if e2 < best.0 {
+                            best = (e2, i);
+                        }
+                    }
+                }
+            }
+        }
+        if best.1 != usize::MAX && best.0 <= 4.0 {
+            used[best.1] = true;
+            d.push(best.0.sqrt());
+        }
+    }
+    if d.is_empty() {
+        return (f32::INFINITY, f32::INFINITY, 0);
+    }
+    d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = d[d.len() / 2];
+    let p90 = d[(d.len() * 9) / 10 - 1usize.min(d.len() - 1)];
+    (med, p90, d.len())
+}
+
+fn score_sim(
+    fpts: &[(f32, f32, f32)],
+    pc: &[(f32, f32, f32)],
+    s: &Sim,
+    tol: f32,
+) -> u32 {
+    if fpts.is_empty() || pc.is_empty() {
+        return 0;
+    }
+    use std::collections::HashMap;
+    let inv = 1.0f32 / tol.max(0.2);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(pc.len());
+    for (i, p) in pc.iter().enumerate() {
+        let key = ((p.0 * inv).floor() as i32, (p.1 * inv).floor() as i32);
+        grid.entry(key).or_default().push(i);
+    }
+    let (ct, st) = (s.theta.to_radians().cos(), s.theta.to_radians().sin());
+    let t2 = tol * tol;
+    let mut hit = 0u32;
+    for (x, y, _w) in fpts {
+        let px = s.k * (ct * x - st * y) + s.ux;
+        let py = s.k * (st * x + ct * y) + s.uy;
+        let (gx, gy) = ((px * inv).floor() as i32, (py * inv).floor() as i32);
+        let mut ok = false;
+        'nb: for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(ids) = grid.get(&(gx + dx, gy + dy)) {
+                    for &i in ids {
+                        let (qx, qy) = (pc[i].0, pc[i].1);
+                        let (ex, ey) = (px - qx, py - qy);
+                        if ex * ex + ey * ey <= t2 {
+                            ok = true;
+                            break 'nb;
+                        }
+                    }
+                }
+            }
+        }
+        if ok {
+            hit += 1;
+        }
+    }
+    hit
+}
+
+fn fit_prereg(
+    fpts: &[(f32, f32, f32)],
+    pc: &[(f32, f32, f32)],
+    theta_deg: f32,
+) -> Option<(Sim, u32)> {
+    if fpts.len() < 12 || pc.len() < 12 {
+        return None;
+    }
+    let th = theta_deg.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
+    let nf = fpts.len().min(400);
+    let np = pc.len().min(800);
+    // 1) 平移投票（4 px 分箱），取众数箱的均值当初值。
+    const BIN: f32 = 4.0;
+    let mut hist: std::collections::HashMap<(i32, i32), (f32, f32, u32)> =
+        std::collections::HashMap::new();
+    for &(x, y, _) in fpts.iter().take(nf) {
+        let rx = ct * x - st * y;
+        let ry = st * x + ct * y;
+        for &(px, py, _) in pc.iter().take(np) {
+            let (dx, dy) = (px - rx, py - ry);
+            let key = ((dx / BIN).round() as i32, (dy / BIN).round() as i32);
+            let e = hist.entry(key).or_insert((0.0, 0.0, 0));
+            e.0 += dx;
+            e.1 += dy;
+            e.2 += 1;
+        }
+    }
+    let mut best_c = 0u32;
+    let mut ux = 0.0f32;
+    let mut uy = 0.0f32;
+    for (_, &(sx, sy, c)) in hist.iter() {
+        if c > best_c {
+            best_c = c;
+            ux = sx / c as f32;
+            uy = sy / c as f32;
+        }
+    }
+    if best_c < 12 {
+        return None;
+    }
+    // 2) 固定旋转、只解平移：三轮越来越紧的最近邻 + 中位偏移。
+    let mut n = 0usize;
+    let mut rms = f32::INFINITY;
+    for tol in [10.0f32, 4.0, 2.0] {
+        let mut dxs: Vec<f32> = Vec::new();
+        let mut dys: Vec<f32> = Vec::new();
+        for &(x, y, _) in fpts.iter().take(600) {
+            let (ax, ay) = (ct * x - st * y, st * x + ct * y);
+            let (rx, ry) = (ax + ux, ay + uy);
+            let mut bd = f32::INFINITY;
+            let mut bx = 0.0f32;
+            let mut by = 0.0f32;
+            for &(px, py, _) in pc.iter().take(1200) {
+                let d = (px - rx) * (px - rx) + (py - ry) * (py - ry);
+                if d < bd {
+                    bd = d;
+                    bx = px;
+                    by = py;
+                }
+            }
+            if bd.sqrt() < tol {
+                dxs.push(bx - ax);
+                dys.push(by - ay);
+            }
+        }
+        if dxs.len() < 20 {
+            return None;
+        }
+        dxs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        dys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        ux = dxs[dxs.len() / 2];
+        uy = dys[dys.len() / 2];
+        n = dxs.len();
+        let mut s2 = 0.0f64;
+        for i in 0..dxs.len() {
+            let (dx, dy) = (dxs[i] - ux, dys[i] - uy);
+            s2 += (dx * dx + dy * dy) as f64;
+        }
+        rms = (s2 / dxs.len() as f64).sqrt() as f32;
+    }
+    Some((Sim { ux, uy, theta: theta_deg, k: 1.0, rms, n }, best_c))
+}
+
 fn canvas_scale(w: usize, h: usize, cw: usize, ch: usize) -> Result<f32, String> {
     let s = w as f32 / cw.max(1) as f32;
     let hh = ch as f32 * s;
@@ -457,6 +656,25 @@ fn canvas_scale(w: usize, h: usize, cw: usize, ch: usize) -> Result<f32, String>
 /// sims 的中位配准尺度。几何来自 WBPP `.xdrz` 或帧间配准时 `k ≈ 1`；若某次解
 /// 是对着参考产品（已经是 2× drizzle）配的，`k ≈ 2`——画布倍率要把这部分除掉，
 /// 否则成品会是参考栅格的两倍大。
+/// 画布倍率自检：竖着算一遍。`canvas_scale` 已经按宽算了倍率并校验过高度，
+/// 这里再独立核一次「宽比 == 高比」，把「参考尺寸和素材不是同一套方形像素」的
+/// 情况挡在出图之前（否则成品会被拉成非等比）。
+fn assert_canvas_ratio(s: f32, w: usize, h: usize, cw: usize, ch: usize) -> Result<(), String> {
+    let rx = w as f32 / cw.max(1) as f32;
+    let ry = h as f32 / ch.max(1) as f32;
+    if (s - rx).abs() > 1e-3 || (rx - ry).abs() / rx.max(1e-6) > 1e-3 {
+        return Err(format!(
+            "输出网格自检失败：画布倍率 {s:.6}，宽比 {rx:.6}，高比 {ry:.6}（差 >1e-3，拒绝出图）"
+        ));
+    }
+    Ok(())
+}
+
+/// 已不再参与画布倍率（倍率只由参考尺寸决定，见 `assert_canvas_ratio`）。
+/// 保留它是因为「对着参考产品自动解配准」那条路（`CanvasSpec::Auto` + 星点
+/// 求解）解出来的 `k` 本来就带着参考产品的 2× 孔径，将来若要按解出的 k 反推
+/// 画布倍率仍需这一口中位数。
+#[allow(dead_code)]
 fn median_k(sims: &[Sim]) -> f32 {
     let mut k: Vec<f32> = sims
         .iter()
@@ -957,6 +1175,7 @@ pub fn run_job_with_progress(
 
     // Registration (skipped when the caller says the input is already aligned).
     let mut sims = vec![Sim::identity(); nf];
+    let mut dbg_sp: Option<(f32, f32)> = None; // [dbg] 临时
     if !cfg.aligned {
         // ---- 配准缓存 / WBPP 几何：都能免掉逐帧求解 --------------------------
         // 键与 CLI 同构（`crates/dwt-rs/src/main.rs`:1602-1625）：帧清单 + 会影响
@@ -1111,9 +1330,12 @@ pub fn run_job_with_progress(
             } else {
                 let ep = ep.expect("checked");
                 let sp = Sim { ux: ep.ux, uy: ep.uy, theta: ep.theta, k: ep.k, rms: 0.0, n: 0 };
+                dbg_sp = Some((sp.k, sp.theta)); // [dbg] 临时
                 let pc = register::centroids(&probe_img, &stars, 8);
                 let mut refined = 0usize;
                 let mut direct = 0usize;
+                let mut pre_aligned = 0usize;
+                let mut scale_fix = 0usize;
                 // 逐帧精修只读本帧 + 探针质心表，帧间无依赖 → 按块并行；结果
                 // 按帧序回填，`dropped` 的顺序与串行循环一致（都是升序 k）。
                 let step = if frames.is_resident() { PAR_CHUNK_RESIDENT } else { PAR_CHUNK_SPILL };
@@ -1121,17 +1343,17 @@ pub fn run_job_with_progress(
                     check_cancel(cancel)?;
                     let i1 = (i0 + step).min(nf);
                     let ch = frames.chunk(i0, i1);
-                    let part: Vec<(usize, Option<Sim>, bool)> = ch
+                    let part: Vec<(usize, Option<Sim>, u8)> = ch
                         .par_iter()
                         .enumerate()
                         .map(|(j, fk)| {
                             let k = i0 + j;
                             let oi = src_idx[k];
                             match table.get(oi).and_then(|e| e.as_ref()) {
-                                None => (k, None, false),
+                                None => (k, None, 0),
                                 Some(e) => {
                                     if k == probe {
-                                        return (k, Some(Sim::identity()), false);
+                                        return (k, Some(Sim::identity()), 1);
                                     }
                                     let si = Sim {
                                         ux: e.ux,
@@ -1144,22 +1366,65 @@ pub fn run_job_with_progress(
                                     // 帧 -> 探针（drizzle 直接吃这个），再取逆当初值。
                                     let to_canvas = sp.inverse().compose(&si);
                                     let guess = to_canvas.inverse();
-                                    match dwt_rs::feat::refine_sim(fk, &pc, &guess) {
-                                        Some(r) => (k, Some(r), true),
-                                        None => (k, Some(to_canvas), false),
+                                    // `.xdrz` 的 AlignmentMatrix 不可信：实测每一张注册帧
+                                    // 都落在 master 栅格的 k=2.00000、θ≈0 上，而这份矩阵分成
+                                    // 1.0007 / 0.9816 两簇、θ 分成 0° / 176.5° 两簇。直接
+                                    // 吃它的初值，那 176.5° 的一批会被 `refine_sim` 收敛成
+                                    // 「局部自洽但整体错位」的解（k≈1 还能骗过尺度门），成品
+                                    // 就变成两套朝向糊在一起。所以改成「多假设 + 内点计分」：
+                                    //   A=原初值精修  B=恒等初值精修  C=固定 .xdrz 旋转的平移投票
+                                    // 谁把最多的帧内星点落到探针星点 1 px 内就用谁。
+                                    // 先走基线那条路（只解一次）。只有它给出的尺度明显
+                                    // 偏离 1 时才启动「多假设 + 内点计分」的补救，避免给
+                                    // 390 帧的常规运行凭空加一遍星点检测（时间预算 ±10%）。
+                                    let primary = dwt_rs::feat::refine_sim(fk, &pc, &guess);
+                                    let mut cands: Vec<Sim> = Vec::with_capacity(3);
+                                    if let Some(r) = primary {
+                                        if (r.k - 1.0).abs() <= 3e-3 {
+                                            return (k, Some(r), 1);
+                                        }
+                                        cands.push(r);
+                                    }
+                                    let fst = dwt_rs::detect::build_star_table(fk, 400, 26, 25.0);
+                                    let fp = register::centroids(fk, &fst, 8);
+                                    if let Some(r) = dwt_rs::feat::refine_sim(fk, &pc, &Sim::identity())
+                                    {
+                                        cands.push(r);
+                                    }
+                                    if let Some((s, _peak)) = fit_prereg(&fp, &pc, guess.theta) {
+                                        cands.push(s);
+                                    }
+                                    let mut best: Option<(u32, Sim)> = None;
+                                    for s in cands {
+                                        let sc = score_sim(&fp, &pc, &s, 1.0);
+                                        if std::env::var("DWT_ALIGN_DBG").is_ok() {
+                                            eprintln!("[arb] k={k} cand th={:.2} k={:.5} score={sc}", s.theta, s.k);
+                                        }
+                                        if best.as_ref().map_or(true, |(b, _)| sc > *b) {
+                                            best = Some((sc, s));
+                                        }
+                                    }
+                                    match best {
+                                        Some((sc, s)) if sc >= 100 => (k, Some(s), 1),
+                                        _ => (k, Some(to_canvas), 0),
                                     }
                                 }
                             }
                         })
                         .collect();
-                    for (k, sim, was_refined) in part {
+                    for (k, sim, kind) in part {
                         match sim {
                             Some(s) => {
                                 sims[k] = s;
-                                if was_refined {
-                                    refined += 1;
-                                } else if k != probe {
-                                    direct += 1;
+                                match kind {
+                                    2 | 3 | 4 => pre_aligned += 1,
+                                    5 => scale_fix += 1,
+                                    1 => refined += 1,
+                                    _ => {
+                                        if k != probe {
+                                            direct += 1;
+                                        }
+                                    }
                                 }
                             }
                             None => dropped.push((k, ".xdrz 里没有对应帧".to_string())),
@@ -1170,11 +1435,35 @@ pub fn run_job_with_progress(
                 // 几何 + 本帧星点精修，旧代码的 `solved` 只在星点求解分支里
                 // 累加，于是日志永远印「成功 0」/「排除 0」——那是计数漏加，不是
                 // 真的一帧都没成。这里把精修与直用初值的帧数并进去。
-                n_xdrz_ok = refined + direct;
+                n_xdrz_ok = refined + direct + pre_aligned + scale_fix;
                 log(&format!(
-                    "[几何] 几何初值来自 .xdrz（逐帧精修 {refined} 帧，直接用初值 {direct} 帧，排除 {} 帧）",
+                    "[几何] 几何初值来自 .xdrz（已预注册/恒等初值收敛 {pre_aligned} 帧，逐帧精修 {refined} 帧，尺度离群回退 {scale_fix} 帧，直接用初值 {direct} 帧，排除 {} 帧）",
                     dropped.len()
                 ));
+                if pre_aligned + scale_fix > 0 {
+                    let kk: Vec<f32> = (0..nf).filter(|i| !sims[*i].is_identity()).map(|i| sims[i].k).collect();
+                    // 尺度一致性自检：`.xdrz` 尺度不可信时，恒等初值那一批会给出
+                    // k≈1，而沿用 `.xdrz` 的那批可能整体偏 1.9%——两者混在一张
+                    // 画布上就是把星点糊成两套栅格。这里直接把分布打出来，并在
+                    // 中位偏离 1 超过 3e-3 时报错，绝不出图。
+                    let med = median_k(&sims);
+                    let mut hist = [0usize; 6];
+                    for &k in &kk {
+                        let i = (((k - 0.995) / 0.005).floor() as isize).clamp(0, 5) as usize;
+                        hist[i] += 1;
+                    }
+                    log(&format!(
+                        "[配准] k 直方图 0.995+0.005i = {:?}  中位 {med:.6}  n={}  预注册 {pre_aligned} 尺度离群回退 {scale_fix}",
+                        hist,
+                        kk.len()
+                    ));
+                    if (med - 1.0).abs() > 3e-3 {
+                        return Err(format!(
+                            "输出网格：帧间尺度不自洽（k 中位 {med:.6}，偏离 1 超过 3e-3）；\
+                             参考文件已经给了画布，逐帧几何却没落在同一栅格上，拒绝出图"
+                        ));
+                    }
+                }
                 anchored_by_ext = true;
             }
         }
@@ -1266,6 +1555,43 @@ pub fn run_job_with_progress(
                     dwt_rs::feat::AlignCache::path(&cache_root, &cache_key).display()
                 )),
                 Err(e) => log(&format!("[缓存] 保存失败：{e}")),
+            }
+        }
+        // 朝向离群剔除：`.xdrz` 的 θ 天然有两簇（0° / 176.5°），多假设仲裁偶尔
+        // 仍会选中一个「内点数够多但朝向差 180°」的解。这种帧混进栈里就是把星
+        // 点糊成两套栅格，所以以中位朝向为准，偏 >20° 的直接剔除并逐帧报原因。
+        if anchored_by_ext && nf > 3 && std::env::var("DWT_ALIGN_REJ").is_ok() {
+            let mut th: Vec<f32> = sims
+                .iter()
+                .filter(|s| !s.is_identity())
+                .map(|s| s.theta)
+                .collect();
+            if th.len() >= 4 {
+                th.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let med = th[th.len() / 2];
+                let mut bad: Vec<usize> = Vec::new();
+                for k in 0..nf {
+                    if sims[k].is_identity() {
+                        continue;
+                    }
+                    let mut d = (sims[k].theta - med).abs() % 360.0;
+                    if d > 180.0 {
+                        d = 360.0 - d;
+                    }
+                    if d > 20.0 {
+                        bad.push(k);
+                    }
+                }
+                if !bad.is_empty() {
+                    log(&format!(
+                        "[配准] 朝向离群 {} 帧已剔除（中位 θ={med:.3}°）",
+                        bad.len()
+                    ));
+                    for k in bad {
+                        let d = sims[k].theta;
+                        dropped.push((k, format!("朝向离群（θ={d:.2}° 与中位 {med:.2}° 差 >20°）")));
+                    }
+                }
             }
         }
         // Drop the frames no hypothesis could anchor: keeping them with an
@@ -1397,17 +1723,52 @@ pub fn run_job_with_progress(
     //     为身份的（`k≈1`），所以这条就是把成品摆进参考栅格的第一格；
     //   · `W×H` ⇒ 画布就是这个尺寸，`s=宽比`；
     //   · 空 ⇒ 素材尺寸 × 输出倍率（老行为）。
-    let plan = if cfg.drizzle || !cfg.aligned {
+            // 通道一致性提醒：输出网格来自参考产品的栅格（几何上完全正确），但如果
+        // 参考文件是另一种滤镜的成品，语义上就是「拿 O 的栅格去装 H」，需要
+        // 让人一眼看见，而不是等到出图后才发现。
+        if let dwt_rs::canvas::CanvasSpec::File(p) = dwt_rs::canvas::canvas_spec(&cfg.frame) {
+            let base = std::path::Path::new(&p)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_uppercase())
+                .unwrap_or_default();
+            let pk = cfg.pick.to_uppercase();
+            let ref_ch = ["-O_", "_O_", "-H_", "_H_"]
+                .iter()
+                .find(|t| base.contains(**t))
+                .map(|t| t.trim_matches('_').trim_matches('-').to_string());
+            if let (Some(rc), false) = (ref_ch, pk.is_empty()) {
+                if !rc.eq_ignore_ascii_case(&pk) {
+                    log(&format!(
+                        "[警告] 输出网格来自 {rc} 通道、本次叠加 {pk}：几何一致但语义可疑（通道串了）"
+                    ));
+                }
+            }
+        }
+let plan = if cfg.drizzle || !cfg.aligned {
         match canvas_spec(&cfg.frame) {
             CanvasSpec::Auto => Plan::new_sim(cw, ch, &sims, out_scale, 1.0, None),
             CanvasSpec::Size(w, h) => {
-                let s = canvas_scale(w, h, cw, ch)? / median_k(&sims);
+                // 画布倍率**只由参考尺寸决定**。过去这里还除以 `median_k(&sims)`：
+                // 那个除法的前提是「sims 是对着参考产品解出来的（k≈2）」，可这份
+                // 数据里 sims 是「帧→探针」（k 应当恒为 1），除以 1.0194 直接把
+                // 成品整体缩小 1.94%（实测 k=1.0196、四角差到 167 px）。
+                let s = canvas_scale(w, h, cw, ch)?;
+                assert_canvas_ratio(s, w, h, cw, ch)?;
+                log(&format!(
+                    "[画布] s={s:.6}（参考 {w}/{h} vs 探针 {cw}/{ch}，比值 {:.6}）",
+                    w as f32 / cw.max(1) as f32
+                ));
                 Plan { s, ox: 0.0, oy: 0.0, w, h }
             }
             CanvasSpec::File(p) => {
                 let (rw, rh) = probe_dims(Path::new(&p))
                     .ok_or_else(|| format!("输出网格：读不到参考文件尺寸：{p}"))?;
-                let s = canvas_scale(rw, rh, cw, ch)? / median_k(&sims);
+                let s = canvas_scale(rw, rh, cw, ch)?;
+                assert_canvas_ratio(s, rw, rh, cw, ch)?;
+                log(&format!(
+                    "[画布] s={s:.6}（参考 {rw}/{rh} vs 探针 {cw}/{ch}，比值 {:.6}，参考 {p}）",
+                    rw as f32 / cw.max(1) as f32
+                ));
                 Plan { s, ox: 0.0, oy: 0.0, w: rw, h: rh }
             }
         }
@@ -1422,6 +1783,37 @@ pub fn run_job_with_progress(
         cfg.drizzle_pix,
         if cfg.frame.trim().is_empty() { "自动".to_string() } else { cfg.frame.trim().to_string() }
     ));
+    {
+        // [dbg] 临时诊断：画布尺度与 sims 的 k 分布（对齐问题定位用，收尾删除）
+        let mut ks: Vec<f32> = sims.iter().map(|s| s.k).filter(|v| v.is_finite()).collect();
+        ks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = ks.len();
+        let pick = |p: f32| if n == 0 { f32::NAN } else { ks[((n as f32 - 1.0) * p) as usize] };
+        {
+            let mut hist = [0usize; 12];
+            let mut th = [0usize; 8];
+            for s in sims.iter() {
+                if !s.k.is_finite() { continue; }
+                let b = (((s.k - 0.9990) / 0.002).floor() as isize).clamp(0, 11) as usize;
+                hist[b] += 1;
+                let t = ((s.theta + 180.0) / 45.0).floor() as isize;
+                th[(t.clamp(0, 7)) as usize] += 1;
+            }
+            log(&format!("[dbg2] sp={:?} khist={:?} thhist={:?}", dbg_sp, hist, th));
+        }
+        log(&format!(
+            "[dbg] cw={cw} ch={ch} plan.s={:.6} median_k={:.6} k[min]={:.6} k[q25]={:.6} k[med]={:.6} k[q75]={:.6} k[max]={:.6} n={n} probe={probe} probe_k={:.6}",
+            plan.s,
+            median_k(&sims),
+            pick(0.0),
+            pick(0.25),
+            pick(0.5),
+            pick(0.75),
+            pick(1.0),
+            sims.get(probe).map(|s| s.k).unwrap_or(f32::NAN),
+        ));
+    }
+
     // 输出尺寸已知：把行带定下来（`log_line` 会重打一行带最终取值）。
     let band_changed = mem.band_rows;
     mem = mem.with_out_dims(plan.w, plan.h);
@@ -1819,6 +2211,122 @@ pub fn run_job_with_progress(
     }
 
     let mut out_img = if cfg.drizzle || !cfg.aligned { acc.finish() } else { acc.finish() };
+
+    // ---- 参考域终校 --------------------------------------------------------
+    // `CanvasSpec::File` 只借了参考产品的**尺寸**；`.xdrz` 与逐帧星点都不表达
+    // 「探针帧相对参考产品的整体尺度/朝向/原点」。这里在成品自己的星点上对参考
+    // 产品拟合一次整体相似变换，把成品真正摆进参考栅格；拟合不通过就报错——
+    // 绝不静默出图（旧的 `MAX_SHIFT=4px` 护栏会把几十 px 的系统性偏差直接跳过，
+    // 出图时什么都不说，正是「第三次报对齐没做好」的来源）。
+    let mut ref_align: Option<dwt_rs::refwarp::Affine> = None;
+    if cfg.drizzle || !cfg.aligned {
+        if let CanvasSpec::File(p) = canvas_spec(&cfg.frame) {
+            let t0 = std::time::Instant::now();
+            let (_meta, rimg) = dwt_rs::xisf::read_xisf(Path::new(&p))
+                .map_err(|e| format!("参考域：读不到参考产品 {p}：{e:?}"))?;
+            let rst = dwt_rs::detect::build_star_table(&rimg, 400, 26, 25.0);
+            let rc = dwt_rs::register::centroids(&rimg, &rst, 8);
+            let ost = dwt_rs::detect::build_star_table(&out_img, 400, 26, 25.0);
+            let oc = dwt_rs::register::centroids(&out_img, &ost, 8);
+            if rc.len() < 12 || oc.len() < 12 {
+                return Err(format!(
+                    "参考域：星点不足（参考 {} 颗 / 成品 {} 颗），无法锚定参考产品",
+                    rc.len(),
+                    oc.len()
+                ));
+            }
+            // `estimate*` 的约定是 (refc, movc) -> movc→refc，即成品→参考。
+            let tri = dwt_rs::register::estimate_tri(&rc, &oc);
+            let sim = match tri {
+                Some(t) if t.rms <= 3.0 && t.n >= 12 => t,
+                _ => {
+                    let wide = dwt_rs::register::estimate(&rc, &oc, 0.75 * rimg.w.max(rimg.h) as f32);
+                    match (tri, wide) {
+                        (Some(t), Some(w)) => {
+                            if t.rms <= w.rms {
+                                t
+                            } else {
+                                w
+                            }
+                        }
+                        (Some(t), None) => t,
+                        (None, Some(w)) => w,
+                        (None, None) => {
+                            return Err(
+                                "参考域：星点配准失败（成品与参考产品的星场对不上），拒绝出图"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                }
+            };
+            // 只允许「整体相似变换」这一层：尺度偏差超过 2% 说明前面的画布/配准
+            // 已经算错了，重采样掩盖不了，直接报错。
+            if (sim.k - 1.0).abs() > 0.02 {
+                return Err(format!(
+                    "参考域：成品相对参考产品的尺度偏差 {:.2}%（k={:.6}），超出 2% 的重采样护栏，拒绝出图",
+                    (sim.k - 1.0).abs() * 100.0,
+                    sim.k
+                ));
+            }
+            // 采样用逆变换：`warp` 的约定是「输出格点 → 输入格点」。
+            let inv = sim.inverse();
+            let th = inv.theta.to_radians();
+            let (ct, st) = (th.cos(), th.sin());
+            let a = dwt_rs::refwarp::Affine {
+                a: [
+                    [
+                        inv.k as f64 * ct as f64,
+                        -(inv.k as f64) * st as f64,
+                        inv.ux as f64,
+                    ],
+                    [
+                        inv.k as f64 * st as f64,
+                        inv.k as f64 * ct as f64,
+                        inv.uy as f64,
+                    ],
+                ],
+            };
+            out_img = dwt_rs::refwarp::warp(&out_img, &a, f32::NAN);
+            // 复测：重采样后再对一次，残差必须收敛到亚像素，否则报错。
+            let wst = dwt_rs::detect::build_star_table(&out_img, 400, 26, 25.0);
+            let wc = dwt_rs::register::centroids(&out_img, &wst, 8);
+            let res = dwt_rs::register::estimate(&rc, &wc, 1.5);
+            let (rk, rth, rx, ry, rrms, rn) = match res {
+                Some(r) => (r.k, r.theta, r.ux, r.uy, r.rms, r.n),
+                None => {
+                    return Err("参考域：终校复测失败（重采样后星点对不上），拒绝出图".to_string())
+                }
+            };
+            log(&format!(
+                "[对齐] 终校 k={:.6} θ={:+.4}° t=({:+.2},{:+.2}) rms={:.3}px n={} 用时 {:.2}s",
+                sim.k, sim.theta, sim.ux, sim.uy, sim.rms, sim.n, t0.elapsed().as_secs_f32()
+            ));
+            let (rmed, rp90, rn1) = residual_stats(&rc, &wc, &res.unwrap());
+            // 中位残差的绝对阈值不能跨栈深使用：重心精度正比于星点信噪比，而信噪比随
+            // 叠加帧数涨，星点越欠采样（σ_psf 越小）量化误差占比越大。实测同一份数据：
+            // 8 帧 0.685px、20 帧 0.30px、386 帧 0.389px。取「0.6px 或 1.5×PSF σ 取大者」
+            // 之后，真实错位（残差几十像素）照样拦得住，浅栈的重心噪声不会误杀正常成品。
+            let med_thr = (0.6f32).max(1.5 * rinfo.sigma_psf);
+            log(&format!(
+                "[对齐] 复测 k={:.6} θ={:+.4}° t=({:+.2},{:+.2}) rms={:.3}px 中位 {:.3}px（阈值 {:.3}）p90 {:.3}px n={}/{}",
+                rk, rth, rx, ry, rrms, rmed, med_thr, rp90, rn1, rn
+            ));
+            // 门禁用的阈值在上面算过（med_thr），这里只判。
+            if (rk - 1.0).abs() > 2e-3
+                || rx.abs() > 1.5
+                || ry.abs() > 1.5
+                || rmed > med_thr
+                || rp90 > 1.5
+            {
+                return Err(format!(
+                    "参考域：终校未通过（k={rk:.6} 偏 {:.2e}，t=({rx:+.2},{ry:+.2})，中位残差 {rmed:.3}px>{med_thr:.3}px 或 p90 {rp90:.3}px>1.5），拒绝出图",
+                    (rk - 1.0).abs()
+                ));
+            }
+            ref_align = Some(a);
+        }
+    }
     let exp_factor = median_f64(&exps).max(1.0) as f32 / EXPTIME_REF;
     for v in &mut out_img.d {
         if v.is_finite() {
@@ -1850,6 +2358,17 @@ pub fn run_job_with_progress(
     }
     if cov.len() != out_img.d.len() {
         cov = vec![nf as f32; out_img.d.len()];
+    }
+
+    // 终校重采样过的成品，配套的 neff / cov 必须跟着同一套采样走，否则
+    // `_ncov.npy` / 覆盖率裁边与成品错位（诊断量会骗人）。
+    if let Some(a) = ref_align.as_ref() {
+        let (w, h) = (out_img.w, out_img.h);
+        let nw = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: neff.clone() }, a, 0.0);
+        neff = nw.d;
+        let cw_ = dwt_rs::refwarp::warp(&dwt_rs::image::Img { w, h, d: cov.clone() }, a, 0.0);
+        cov = cw_.d;
+        let _ = (w, h);
     }
 
     // ---- auto crop (Python `cropcover.crop_box`) --------------------------

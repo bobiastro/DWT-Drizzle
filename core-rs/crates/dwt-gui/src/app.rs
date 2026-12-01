@@ -463,6 +463,20 @@ impl DrizzleApp {
                 LogKind::Warn,
             );
         }
+        // 输出网格拿的是另一个通道的 master：几何一致（同一栅格），但基准记错了通道。
+        if crate::config::looks_like_path(&cfg.frame) {
+            if let Some(fc) = crate::config::channel_of(&cfg.frame) {
+                let pk = cfg.pick.trim().to_ascii_uppercase();
+                if !pk.is_empty() && !fc.eq_ignore_ascii_case(&pk) {
+                    self.push(
+                        format!(
+                            "[警告] 输出网格来自 {fc} 通道、本次叠加 {pk}：几何一致但语义可疑"
+                        ),
+                        LogKind::Warn,
+                    );
+                }
+            }
+        }
         self.log.clear();
         self.log_dropped = 0;
         self.log_follow = true;
@@ -824,6 +838,28 @@ impl DrizzleApp {
         }
     }
 
+    /// 「输出网格」填的是别的通道的 master 吗？
+    ///
+    /// 几何上无害（同一晚的 H/O master 本来就是同一栅格），但语义上错的：
+    /// 拿 O 的 master 给 H 当画布，等于把这次叠加的对齐基准记在了另一个通道上，
+    /// 一旦两个通道的栅格有一像素级差异（或者用户换滤镜），就会变成难查的错位。
+    /// 返回 `(网格通道, 本次叠加通道)`，两者相同或任一侧认不出来就返回 `None`。
+    fn grid_channel_mismatch(&self) -> Option<(String, String)> {
+        if !crate::config::looks_like_path(&self.params.frame) {
+            return None;
+        }
+        let fc = crate::config::channel_of(&self.params.frame)?;
+        let pick = self.params.pick.trim().to_ascii_uppercase();
+        if pick.is_empty() {
+            return None;
+        }
+        if fc.eq_ignore_ascii_case(&pick) {
+            None
+        } else {
+            Some((fc, pick))
+        }
+    }
+
     fn header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header")
             .exact_height(74.0)
@@ -889,6 +925,20 @@ impl DrizzleApp {
                         if theme::tab_button(ui, self.tab == tab, tab.label()).clicked() {
                             self.tab = tab;
                         }
+                    }
+                    // 通道串用常驻提示：四页都能看见（也进 --dump-pages 截图），
+                    // 不只躺在日志里等人翻。
+                    if let Some((fc, pk)) = self.grid_channel_mismatch() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "⚠ 输出网格来自 {fc} 通道 · 本次叠加 {pk}"
+                                ))
+                                .size(12.0)
+                                .strong()
+                                .color(theme::WARN),
+                            );
+                        });
                     }
                 });
             });
@@ -1157,6 +1207,16 @@ impl DrizzleApp {
             );
             if self.params.frame != f0 {
                 self.grid_manual = true;
+            }
+            if let Some((fc, pk)) = self.grid_channel_mismatch() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ 这个网格是 {fc} 通道的 master，本次叠加的是 {pk}：几何上同一栅格，但基准记在别的通道上。"
+                    ))
+                    .size(11.0)
+                    .color(theme::WARN),
+                );
             }
             let x0 = self.params.xdrz.clone();
             theme::path_row(

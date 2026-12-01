@@ -18,6 +18,8 @@ pub const LOG_BG: Color32 = Color32::from_rgb(0x0f, 0x15, 0x20);
 pub const LOG_FG: Color32 = Color32::from_rgb(0xcb, 0xd5, 0xe1);
 pub const OK: Color32 = Color32::from_rgb(0x16, 0x7a, 0x3c);
 pub const ERR: Color32 = Color32::from_rgb(0xb9, 0x1c, 0x1c);
+/// 警示黄（浅底上的琥珀色，比纯黄可读）：通道串用、护栏触发一类「不致命但要人看见」。
+pub const WARN: Color32 = Color32::from_rgb(0xb0, 0x76, 0x00);
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
